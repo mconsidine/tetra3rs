@@ -7,161 +7,16 @@
 //!
 //! The solver's auto-parity detection handles the CD matrix orientation.
 
+mod fits;
 mod test_data;
 
+use fits::{get_f64, Header};
 use numeris::Vector3;
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::time::Instant;
 use tetra3::{
-    extract_centroids_fast, CalibrateConfig, CentroidExtractionConfig, DistortionModelType,
-    FastCentroidConfig, GenerateDatabaseConfig, SolveConfig, SolverDatabase,
+    CalibrateConfig, CentroidExtractionConfig, DistortionModelType, GenerateDatabaseConfig,
+    SolveConfig, SolverDatabase,
 };
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Minimal FITS reader
-// ═══════════════════════════════════════════════════════════════════════════
-
-#[derive(Debug, Clone)]
-enum FitsValue {
-    Float(f64),
-    Int(i64),
-    #[allow(dead_code)]
-    Str(String),
-}
-
-struct FitsHdu {
-    headers: HashMap<String, FitsValue>,
-    data_offset: u64,
-    data_len: u64,
-}
-
-fn parse_header_card(card: &[u8; 80]) -> Option<(String, FitsValue)> {
-    let card_str = String::from_utf8_lossy(card);
-    let keyword = card_str[..8].trim().to_string();
-    if keyword.is_empty() || keyword == "COMMENT" || keyword == "HISTORY" || keyword == "END" {
-        return None;
-    }
-    if card_str.len() < 10 || &card_str[8..10] != "= " {
-        return None;
-    }
-    let value_str = card_str[10..].trim();
-    let value = if let Some(rest) = value_str.strip_prefix('\'') {
-        if let Some(end) = rest.find('\'') {
-            FitsValue::Str(rest[..end].trim().to_string())
-        } else {
-            FitsValue::Str(rest.trim().to_string())
-        }
-    } else {
-        let num_part = if let Some(slash) = value_str.find('/') {
-            value_str[..slash].trim()
-        } else {
-            value_str
-        };
-        if let Ok(i) = num_part.parse::<i64>() {
-            FitsValue::Int(i)
-        } else if let Ok(f) = num_part.parse::<f64>() {
-            FitsValue::Float(f)
-        } else {
-            FitsValue::Str(num_part.to_string())
-        }
-    };
-    Some((keyword, value))
-}
-
-fn read_fits_hdus(path: &str) -> Vec<FitsHdu> {
-    let mut file = File::open(path).expect("Failed to open FITS file");
-    let mut hdus = Vec::new();
-    let mut offset: u64 = 0;
-
-    loop {
-        let mut headers = HashMap::new();
-        let mut found_end = false;
-
-        loop {
-            let mut block = [0u8; 2880];
-            if file.read_exact(&mut block).is_err() {
-                return hdus;
-            }
-            offset += 2880;
-            for i in 0..36 {
-                let card: &[u8; 80] = block[i * 80..(i + 1) * 80].try_into().unwrap();
-                let card_str = String::from_utf8_lossy(card);
-                if card_str.starts_with("END") {
-                    found_end = true;
-                    break;
-                }
-                if let Some((k, v)) = parse_header_card(card) {
-                    headers.insert(k, v);
-                }
-            }
-            if found_end {
-                break;
-            }
-        }
-
-        let naxis = match headers.get("NAXIS") {
-            Some(FitsValue::Int(n)) => *n as usize,
-            _ => 0,
-        };
-        let bitpix = match headers.get("BITPIX") {
-            Some(FitsValue::Int(n)) => *n,
-            _ => 8,
-        };
-
-        let mut data_len: u64 = if naxis > 0 {
-            let bytes_per_pixel = bitpix.unsigned_abs() / 8;
-            let mut npixels: u64 = 1;
-            for i in 1..=naxis {
-                let key = format!("NAXIS{}", i);
-                if let Some(FitsValue::Int(n)) = headers.get(&key) {
-                    npixels *= *n as u64;
-                }
-            }
-            npixels * bytes_per_pixel
-        } else {
-            0
-        };
-
-        if let Some(FitsValue::Int(pcount)) = headers.get("PCOUNT") {
-            data_len += *pcount as u64;
-        }
-
-        let data_offset = offset;
-        let padded = data_len.div_ceil(2880) * 2880;
-        offset += padded;
-        file.seek(SeekFrom::Start(offset)).ok();
-
-        hdus.push(FitsHdu {
-            headers,
-            data_offset,
-            data_len,
-        });
-    }
-}
-
-fn get_f64(hdu: &FitsHdu, key: &str) -> Option<f64> {
-    match hdu.headers.get(key) {
-        Some(FitsValue::Float(f)) => Some(*f),
-        Some(FitsValue::Int(i)) => Some(*i as f64),
-        _ => None,
-    }
-}
-
-fn read_f32_image(path: &str, hdu: &FitsHdu) -> Vec<f32> {
-    let mut file = File::open(path).expect("Failed to open FITS file");
-    file.seek(SeekFrom::Start(hdu.data_offset)).unwrap();
-    let npixels = hdu.data_len as usize / 4;
-    let mut buf = vec![0u8; hdu.data_len as usize];
-    file.read_exact(&mut buf).unwrap();
-    let mut pixels = Vec::with_capacity(npixels);
-    for i in 0..npixels {
-        let bytes: [u8; 4] = buf[i * 4..(i + 1) * 4].try_into().unwrap();
-        pixels.push(f32::from_be_bytes(bytes));
-    }
-    pixels
-}
 
 /// Trim TESS image to science region: rows 0–2047, columns 44–2091.
 /// Returns (trimmed_pixels, sci_width, sci_height).
@@ -208,7 +63,7 @@ fn angular_separation(a: &Vector3<f32>, b: &Vector3<f32>) -> f32 {
 
 /// Get a SIP polynomial coefficient from the header (e.g. "A_2_1").
 /// Returns 0.0 if the key is not present.
-fn get_sip_coeff(hdu: &FitsHdu, prefix: &str, p: usize, q: usize) -> f64 {
+fn get_sip_coeff(hdu: &Header, prefix: &str, p: usize, q: usize) -> f64 {
     let key = format!("{}_{}_{}", prefix, p, q);
     get_f64(hdu, &key).unwrap_or(0.0)
 }
@@ -216,15 +71,11 @@ fn get_sip_coeff(hdu: &FitsHdu, prefix: &str, p: usize, q: usize) -> f64 {
 /// Apply SIP distortion correction (forward: pixel → corrected pixel).
 /// u, v are pixel offsets from CRPIX (0-indexed: x - (CRPIX1 - 1)).
 /// Returns (u + f(u,v), v + g(u,v)) where f and g are the SIP polynomials.
-fn apply_sip_forward(hdu: &FitsHdu, u: f64, v: f64) -> (f64, f64) {
-    let a_order = match hdu.headers.get("A_ORDER") {
-        Some(FitsValue::Int(n)) => *n as usize,
-        _ => return (u, v), // no SIP
+fn apply_sip_forward(hdu: &Header, u: f64, v: f64) -> (f64, f64) {
+    let (Some(a_order), Some(b_order)) = (hdu.get_int("A_ORDER"), hdu.get_int("B_ORDER")) else {
+        return (u, v); // no SIP
     };
-    let b_order = match hdu.headers.get("B_ORDER") {
-        Some(FitsValue::Int(n)) => *n as usize,
-        _ => return (u, v),
-    };
+    let (a_order, b_order) = (a_order as usize, b_order as usize);
 
     let mut f = 0.0;
     for p in 0..=a_order {
@@ -252,7 +103,7 @@ fn apply_sip_forward(hdu: &FitsHdu, u: f64, v: f64) -> (f64, f64) {
 /// Compute the RA/Dec (degrees) at a given pixel coordinate in the full-frame
 /// image using the full WCS chain: pixel → SIP → CD matrix → TAN deprojection.
 /// pixel_x, pixel_y are 0-indexed full-frame coordinates.
-fn pixel_to_radec(hdu: &FitsHdu, pixel_x: f64, pixel_y: f64) -> (f64, f64) {
+fn pixel_to_radec(hdu: &Header, pixel_x: f64, pixel_y: f64) -> (f64, f64) {
     // CRPIX is 1-indexed in FITS
     let crpix1 = get_f64(hdu, "CRPIX1").expect("Missing CRPIX1");
     let crpix2 = get_f64(hdu, "CRPIX2").expect("Missing CRPIX2");
@@ -335,8 +186,8 @@ fn build_tess_database() -> SolverDatabase {
 
 #[test]
 fn test_tess_fits_solve() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("debug")
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug"))
+        .is_test(true)
         .try_init();
 
     // Ensure all test files are downloaded
@@ -361,24 +212,14 @@ fn test_tess_fits_solve() {
         println!("Testing: {} ({})", tc.filename, tc.description);
 
         // ── Read the FITS file (data is in HDU 1 for TESS) ──
-        let hdus = read_fits_hdus(&fits_path);
-        assert!(
-            hdus.len() >= 2,
-            "Expected at least 2 HDUs in TESS FITS file"
-        );
-
-        let image_hdu = &hdus[1]; // HDU 1 = image extension
-        let naxis1 = match image_hdu.headers.get("NAXIS1") {
-            Some(FitsValue::Int(n)) => *n as u32,
-            _ => panic!("Missing NAXIS1"),
-        };
-        let naxis2 = match image_hdu.headers.get("NAXIS2") {
-            Some(FitsValue::Int(n)) => *n as u32,
-            _ => panic!("Missing NAXIS2"),
-        };
+        let fits::FitsImage {
+            header,
+            width: naxis1,
+            height: naxis2,
+            pixels,
+        } = fits::read_image(&fits_path, 1);
+        let image_hdu = &header;
         println!("  Full image size: {} x {}", naxis1, naxis2);
-
-        let pixels = read_f32_image(&fits_path, image_hdu);
         assert_eq!(pixels.len(), (naxis1 as usize) * (naxis2 as usize));
 
         // Trim to science region (rows 0-2047, cols 44-2091) to remove
@@ -443,18 +284,7 @@ fn test_tess_fits_solve() {
         // ── Extract centroids ──
         // TESS images have high background (~150-200 DN). Saturated stars
         // create elongated blobs, so max_elongation is set high (30.0).
-        let extract_config = CentroidExtractionConfig {
-            sigma_threshold: 150.0,
-            min_pixels: 3,
-            max_pixels: 10000,
-            max_centroids: None,
-            sigma_clip_iterations: 5,
-            sigma_clip_factor: 3.0,
-            local_bg_block_size: Some(128),
-            max_elongation: Some(30.0),
-            matched_filter_sigma: None,
-            ..Default::default()
-        };
+        let extract_config = tess_extract_config();
 
         let extraction = tetra3::extract_centroids_from_raw(
             &clean_pixels,
@@ -550,15 +380,33 @@ fn test_tess_fits_solve() {
     assert_eq!(failed, 0, "{} TESS solve tests failed", failed);
 }
 
-/// Benchmark: fast single-pass centroid path vs. the connected-component path
-/// on real TESS frames — speed, centroid-position agreement, end-to-end solve.
+/// Extraction settings for TESS full-frame images.
+///
+/// TESS is undersampled (21″ pixels, PSF σ ≈ 0.75 px) and its fields are
+/// crowded, so: a narrow PSF, and a threshold well above the noise so that
+/// only stars standing clear of the confusion are kept. The brightest stars
+/// saturate and bleed along columns; the solver needs them, so the
+/// elongation limit is looser than the default — but not off: the longest
+/// bleeds put the center of mass pixels away from the star.
+fn tess_extract_config() -> CentroidExtractionConfig {
+    CentroidExtractionConfig {
+        psf_sigma: 0.8,
+        sigma_threshold: 50.0,
+        bg_block_size: 128,
+        max_elongation: Some(6.0),
+        ..Default::default()
+    }
+}
+
+/// Benchmark: detection at full resolution vs. on the 2×2-binned frame, on
+/// real TESS frames — speed, centroid-position agreement, end-to-end solve.
 ///
 /// `#[ignore]` (timing/diagnostic, not a pass/fail gate). Run with:
-///   cargo test --test tess_solve_test --features image -- --ignored --nocapture bench_fast_vs_ccl
-/// Add `--features image,parallel` to time the multi-threaded blurs.
+///   cargo test --test tess_solve_test --features image -- --ignored --nocapture bench_detection_binning
+/// Add `--features image,parallel` to time the multi-threaded build.
 #[test]
 #[ignore]
-fn bench_fast_vs_ccl_extraction() {
+fn bench_detection_binning() {
     const REPS: u32 = 5;
 
     for tc in TESS_TEST_CASES {
@@ -567,27 +415,19 @@ fn bench_fast_vs_ccl_extraction() {
     let db = build_tess_database();
 
     println!("\n══════════════════════════════════════════════════════════════");
-    println!("Fast single-pass vs. connected-component centroid extraction (best of {REPS})");
+    println!("Full-resolution vs. binned detection (best of {REPS})");
     println!("══════════════════════════════════════════════════════════════");
 
     for tc in TESS_TEST_CASES {
         let fits_path = format!("data/tess_test_images/{}", tc.filename);
-        let hdus = read_fits_hdus(&fits_path);
-        let image_hdu = &hdus[1];
-        let naxis1 = match image_hdu.headers.get("NAXIS1") {
-            Some(FitsValue::Int(n)) => *n as u32,
-            _ => panic!("Missing NAXIS1"),
-        };
-        let naxis2 = match image_hdu.headers.get("NAXIS2") {
-            Some(FitsValue::Int(n)) => *n as u32,
-            _ => panic!("Missing NAXIS2"),
-        };
-        let pixels = read_f32_image(&fits_path, image_hdu);
-        let (trimmed, sci_width, sci_height) = trim_tess_science_region(&pixels, naxis1, naxis2);
-        let clean: Vec<f32> = trimmed
-            .iter()
-            .map(|&v| if v.is_finite() { v } else { 0.0 })
-            .collect();
+        let fits::FitsImage {
+            header,
+            width: naxis1,
+            height: naxis2,
+            pixels,
+        } = fits::read_image(&fits_path, 1);
+        let image_hdu = &header;
+        let (clean, sci_width, sci_height) = trim_tess_science_region(&pixels, naxis1, naxis2);
 
         // Geometric center of the trimmed science region in full-frame
         // 0-indexed coords: region spans columns [44, 44+sci_width-1], rows
@@ -598,72 +438,6 @@ fn bench_fast_vs_ccl_extraction() {
         let (b_ra, b_dec) = pixel_to_radec(image_hdu, center_x, center_y);
         let true_boresight = radec_to_uvec(b_ra, b_dec);
 
-        let ccl_config = CentroidExtractionConfig {
-            sigma_threshold: 150.0,
-            min_pixels: 3,
-            max_pixels: 10000,
-            local_bg_block_size: Some(128),
-            max_elongation: Some(30.0),
-            ..Default::default()
-        };
-        // Single-pass detector: threshold in noise-σ above a coarse-grid
-        // background (independent of the ~250-DN raw threshold above).
-        let fast_config = FastCentroidConfig {
-            sigma_threshold: 8.0,
-            bg_grid: 128,
-            min_pixels: 3,
-            max_centroids: None,
-            ..Default::default()
-        };
-
-        let best = |f: &dyn Fn() -> usize| -> (f64, usize) {
-            let mut best_ms = f64::INFINITY;
-            let mut n = 0;
-            for _ in 0..REPS {
-                let t = Instant::now();
-                n = f();
-                best_ms = best_ms.min(t.elapsed().as_secs_f64() * 1e3);
-            }
-            (best_ms, n)
-        };
-
-        let ccl = tetra3::extract_centroids_from_raw(&clean, sci_width, sci_height, &ccl_config)
-            .expect("ccl extract");
-        let fast = extract_centroids_fast(&clean, sci_width, sci_height, &fast_config)
-            .expect("fast extract");
-
-        let (ccl_ms, _) = best(&|| {
-            tetra3::extract_centroids_from_raw(&clean, sci_width, sci_height, &ccl_config)
-                .unwrap()
-                .centroids
-                .len()
-        });
-        let (fast_ms, _) = best(&|| {
-            extract_centroids_fast(&clean, sci_width, sci_height, &fast_config)
-                .unwrap()
-                .centroids
-                .len()
-        });
-
-        // Cross-match: nearest CCL centroid to each fast centroid, ≤ 2 px.
-        let mut deltas: Vec<f32> = Vec::new();
-        for f in &fast.centroids {
-            let mut best_d = f32::INFINITY;
-            for c in &ccl.centroids {
-                let d = ((f.x - c.x).powi(2) + (f.y - c.y).powi(2)).sqrt();
-                best_d = best_d.min(d);
-            }
-            if best_d <= 2.0 {
-                deltas.push(best_d);
-            }
-        }
-        deltas.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let (median_d, max_d) = if deltas.is_empty() {
-            (f32::NAN, f32::NAN)
-        } else {
-            (deltas[deltas.len() / 2], *deltas.last().unwrap())
-        };
-
         let solve_config = SolveConfig {
             fov_max_error_rad: Some((2.0_f32).to_radians()),
             match_radius: 0.005,
@@ -672,33 +446,62 @@ fn bench_fast_vs_ccl_extraction() {
             match_max_error: None,
             ..SolveConfig::new((12.0_f32).to_radians(), sci_width, sci_height)
         };
-        let boresight_err_arcmin = |cents: &[tetra3::Centroid]| -> Option<f32> {
-            let sol = db.solve_from_centroids(cents, &solve_config).ok()?;
-            let bs = sol.qicrs2cam.inverse() * Vector3::from_array([0.0, 0.0, 1.0]);
-            Some(angular_separation(&bs, &true_boresight).to_degrees() * 60.0)
-        };
-        let ccl_err = boresight_err_arcmin(&ccl.centroids);
-        let fast_err = boresight_err_arcmin(&fast.centroids);
+        let mut extractor = tetra3::CentroidExtractor::new();
+        let mut results = Vec::new();
+        for binning in [1u32, 2] {
+            let config = CentroidExtractionConfig {
+                detection_binning: Some(binning),
+                ..tess_extract_config()
+            };
+            let mut best_ms = f64::INFINITY;
+            let mut res = None;
+            for _ in 0..REPS {
+                let t = Instant::now();
+                res = Some(
+                    extractor
+                        .extract_from_raw(&clean, sci_width, sci_height, &config)
+                        .expect("extract"),
+                );
+                best_ms = best_ms.min(t.elapsed().as_secs_f64() * 1e3);
+            }
+            let res = res.unwrap();
+            let err = db
+                .solve_from_centroids(&res.centroids, &solve_config)
+                .ok()
+                .map(|sol| {
+                    let bs = sol.qicrs2cam.inverse() * Vector3::from_array([0.0, 0.0, 1.0]);
+                    angular_separation(&bs, &true_boresight).to_degrees() * 60.0
+                });
+            println!(
+                "  binning {binning}: {:6.2} ms   {:5} centroids   psf σ {:?}   solve {}",
+                best_ms,
+                res.centroids.len(),
+                res.psf_sigma_estimate,
+                err.map_or("FAIL".into(), |e| format!("{e:.2}' err")),
+            );
+            results.push(res);
+        }
 
-        println!("\n{} ({}×{})", tc.filename, sci_width, sci_height);
+        // Cross-match: nearest full-resolution centroid to each binned one.
+        let mut deltas: Vec<f32> = Vec::new();
+        for b in &results[1].centroids {
+            let mut best_d = f32::INFINITY;
+            for c in &results[0].centroids {
+                best_d = best_d.min(((b.x - c.x).powi(2) + (b.y - c.y).powi(2)).sqrt());
+            }
+            if best_d <= 2.0 {
+                deltas.push(best_d);
+            }
+        }
+        deltas.sort_by(|a, b| a.total_cmp(b));
         println!(
-            "  CCL : {:6.1} ms   {:4} centroids   solve {}",
-            ccl_ms,
-            ccl.centroids.len(),
-            ccl_err.map_or("FAIL".into(), |e| format!("{e:.2}' err")),
-        );
-        println!(
-            "  Fast: {:6.1} ms   {:4} centroids   solve {}",
-            fast_ms,
-            fast.centroids.len(),
-            fast_err.map_or("FAIL".into(), |e| format!("{e:.2}' err")),
-        );
-        println!(
-            "  speedup {:.2}×   |   {} matched ≤2px: median Δ {:.3} px, max {:.3} px",
-            ccl_ms / fast_ms,
+            "  {} ({}×{}): {} matched ≤2px, median Δ {:.4} px, max {:.3} px",
+            tc.filename,
+            sci_width,
+            sci_height,
             deltas.len(),
-            median_d,
-            max_d,
+            deltas.get(deltas.len() / 2).copied().unwrap_or(f32::NAN),
+            deltas.last().copied().unwrap_or(f32::NAN),
         );
     }
     println!("══════════════════════════════════════════════════════════════");
@@ -715,8 +518,8 @@ fn bench_fast_vs_ccl_extraction() {
 ///    solution within 1 arcmin.
 #[test]
 fn test_tess_distortion_fit_and_center_accuracy() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("debug")
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug"))
+        .is_test(true)
         .try_init();
 
     for tc in TESS_TEST_CASES {
@@ -736,20 +539,13 @@ fn test_tess_distortion_fit_and_center_accuracy() {
         println!("Testing: {} ({})", tc.filename, tc.description);
 
         // ── Read and prepare image ──
-        let hdus = read_fits_hdus(&fits_path);
-        assert!(hdus.len() >= 2);
-        let image_hdu = &hdus[1];
-
-        let naxis1 = match image_hdu.headers.get("NAXIS1") {
-            Some(FitsValue::Int(n)) => *n as u32,
-            _ => panic!("Missing NAXIS1"),
-        };
-        let naxis2 = match image_hdu.headers.get("NAXIS2") {
-            Some(FitsValue::Int(n)) => *n as u32,
-            _ => panic!("Missing NAXIS2"),
-        };
-
-        let pixels = read_f32_image(&fits_path, image_hdu);
+        let fits::FitsImage {
+            header,
+            width: naxis1,
+            height: naxis2,
+            pixels,
+        } = fits::read_image(&fits_path, 1);
+        let image_hdu = &header;
         let (trimmed_pixels, sci_width, sci_height) =
             trim_tess_science_region(&pixels, naxis1, naxis2);
 
@@ -765,18 +561,7 @@ fn test_tess_distortion_fit_and_center_accuracy() {
             .collect();
 
         // ── Extract centroids ──
-        let extract_config = CentroidExtractionConfig {
-            sigma_threshold: 150.0,
-            min_pixels: 3,
-            max_pixels: 10000,
-            max_centroids: None,
-            sigma_clip_iterations: 5,
-            sigma_clip_factor: 3.0,
-            local_bg_block_size: Some(128),
-            max_elongation: Some(30.0),
-            matched_filter_sigma: None,
-            ..Default::default()
-        };
+        let extract_config = tess_extract_config();
 
         let extraction = tetra3::extract_centroids_from_raw(
             &clean_pixels,
@@ -918,7 +703,9 @@ fn test_tess_distortion_fit_and_center_accuracy() {
 ///    - Center pixel RA/Dec within 10" of FITS WCS solution.
 #[test]
 fn test_tess_multi_image_calibration() {
-    let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+        .is_test(true)
+        .try_init();
 
     // Same CCD (Camera 1, CCD 1) across 10 sectors — matching notebook sector list
     let same_ccd_images: &[(&str, &str)] = &[
@@ -966,44 +753,26 @@ fn test_tess_multi_image_calibration() {
     );
 
     // ── Extract centroids from all images up front ──
-    let extract_config = CentroidExtractionConfig {
-        sigma_threshold: 180.0,
-        min_pixels: 3,
-        max_pixels: 10000,
-        max_centroids: None,
-        sigma_clip_iterations: 5,
-        sigma_clip_factor: 3.0,
-        local_bg_block_size: Some(16),
-        max_elongation: Some(6.0),
-        matched_filter_sigma: None,
-        ..Default::default()
-    };
+    let extract_config = tess_extract_config();
 
     struct ImageData {
         centroids: Vec<tetra3::Centroid>,
         sci_width: u32,
         sci_height: u32,
-        image_hdu_headers: HashMap<String, FitsValue>,
+        image_hdu_headers: Header,
         description: &'static str,
     }
 
     let mut images: Vec<ImageData> = Vec::new();
 
     for &(fits_path, description) in same_ccd_images {
-        let hdus = read_fits_hdus(fits_path);
-        assert!(hdus.len() >= 2, "Expected at least 2 HDUs in {}", fits_path);
-        let image_hdu = &hdus[1];
-
-        let naxis1 = match image_hdu.headers.get("NAXIS1") {
-            Some(FitsValue::Int(n)) => *n as u32,
-            _ => panic!("Missing NAXIS1 in {}", fits_path),
-        };
-        let naxis2 = match image_hdu.headers.get("NAXIS2") {
-            Some(FitsValue::Int(n)) => *n as u32,
-            _ => panic!("Missing NAXIS2 in {}", fits_path),
-        };
-
-        let pixels = read_f32_image(fits_path, image_hdu);
+        let fits::FitsImage {
+            header,
+            width: naxis1,
+            height: naxis2,
+            pixels,
+        } = fits::read_image(fits_path, 1);
+        let image_hdu = &header;
         let (trimmed_pixels, sci_width, sci_height) =
             trim_tess_science_region(&pixels, naxis1, naxis2);
 
@@ -1038,7 +807,7 @@ fn test_tess_multi_image_calibration() {
             centroids: extraction.centroids,
             sci_width,
             sci_height,
-            image_hdu_headers: image_hdu.headers.clone(),
+            image_hdu_headers: image_hdu.clone(),
             description,
         });
     }
@@ -1180,11 +949,7 @@ fn test_tess_multi_image_calibration() {
         let rmse_px = rmse_arcsec / arcsec_per_px;
 
         // Compare center pixel against FITS WCS
-        let hdu_for_wcs = FitsHdu {
-            headers: img.image_hdu_headers.clone(),
-            data_offset: 0,
-            data_len: 0,
-        };
+        let hdu_for_wcs = img.image_hdu_headers.clone();
 
         let (solved_ra, solved_dec) = solution.pixel_to_world(0.0, 0.0);
 

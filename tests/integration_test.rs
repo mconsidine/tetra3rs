@@ -14,11 +14,28 @@ fn gaia_catalog_path() -> String {
     test_data::ensure_test_file("data/gaia_merged.bin")
 }
 
+/// Build the test database. With the lib's `std` feature off (the `libm`
+/// configuration, run on the host to exercise the no_std code paths) the file
+/// loader is absent, so read the catalog here.
+fn generate_db(path: &str, config: &GenerateDatabaseConfig) -> tetra3::Result<SolverDatabase> {
+    #[cfg(feature = "std")]
+    {
+        SolverDatabase::generate_from_gaia(path, config)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let bytes = std::fs::read(path).expect("read gaia catalog");
+        SolverDatabase::generate_from_gaia_bytes(&bytes, config)
+    }
+}
+
 /// Build a small test database (wide FOV for speed) and solve a synthetic image.
 #[test]
 fn test_generate_and_solve() {
-    // Initialize tracing for debug output
-    let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
+    // Initialize logging for debug output
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .is_test(true)
+        .try_init();
 
     // ── Step 1: Generate a small database ──
     let config = GenerateDatabaseConfig {
@@ -35,8 +52,7 @@ fn test_generate_and_solve() {
     };
 
     let catalog_path = gaia_catalog_path();
-    let db = SolverDatabase::generate_from_gaia(&catalog_path, &config)
-        .expect("Failed to generate database");
+    let db = generate_db(&catalog_path, &config).expect("Failed to generate database");
 
     println!(
         "Database: {} stars, {} patterns, table size {}",
@@ -114,6 +130,7 @@ fn test_generate_and_solve() {
                     y: cy_rad / pixel_scale,
                     mass: Some(10.0 - db.star_catalog.stars()[idx].mag), // brighter = higher mass
                     cov: None,
+                    shape: None,
                 });
             }
         }
@@ -139,6 +156,33 @@ fn test_generate_and_solve() {
     let result = db.solve_from_centroids(&centroids, &solve_config);
 
     let solution = result.expect("Solver should find a match");
+
+    // Attitude covariance: finite, symmetric, positive-diagonal, and the
+    // boresight uncertainty sits between rmse/(10·√n) and rmse — the matched
+    // stars average the per-star scatter down, but only by ~√n.
+    let cov = solution.attitude_cov_rad2;
+    for i in 0..3 {
+        assert!(
+            cov[i][i].is_finite() && cov[i][i] > 0.0,
+            "cov diag {i}: {}",
+            cov[i][i]
+        );
+        for j in 0..3 {
+            assert!((cov[i][j] - cov[j][i]).abs() <= 1e-12 * cov[i][i].abs().max(cov[j][j].abs()));
+        }
+    }
+    let sigma = solution.attitude_sigma_rad();
+    let pointing = sigma[1].hypot(sigma[2]);
+    let rmse = solution.rmse_rad as f64;
+    let n = solution.num_matches as f64;
+    assert!(
+        pointing < rmse,
+        "pointing σ {pointing:.3e} vs rmse {rmse:.3e}"
+    );
+    assert!(
+        pointing > rmse / (10.0 * n.sqrt()),
+        "pointing σ {pointing:.3e} implausibly small"
+    );
     println!("Solve time: {:.1} ms", solution.solve_time_ms);
     println!("Matches: {}", solution.num_matches);
     println!(
@@ -180,7 +224,9 @@ fn test_generate_and_solve() {
 /// `calibrate_camera` distortion fit).
 #[test]
 fn test_matched_indices_survive_dropped_centroid() {
-    let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .is_test(true)
+        .try_init();
 
     let config = GenerateDatabaseConfig {
         max_fov_deg: 20.0,
@@ -194,8 +240,7 @@ fn test_matched_indices_survive_dropped_centroid() {
         epoch_proper_motion_year: Some(2025.0),
         catalog_nside: 8,
     };
-    let db = SolverDatabase::generate_from_gaia(&gaia_catalog_path(), &config)
-        .expect("Failed to generate database");
+    let db = generate_db(&gaia_catalog_path(), &config).expect("Failed to generate database");
 
     // Same Orion's-belt pointing as `test_generate_and_solve`.
     let target_ra = 83.0_f32.to_radians();
@@ -239,6 +284,7 @@ fn test_matched_indices_survive_dropped_centroid() {
                     y: cy_rad / pixel_scale,
                     mass: Some(10.0 - db.star_catalog.stars()[idx].mag),
                     cov: None,
+                    shape: None,
                 });
                 source_ids.push(db.star_catalog_ids[idx]);
             }
@@ -262,6 +308,7 @@ fn test_matched_indices_survive_dropped_centroid() {
             y: 12.0,
             mass: Some(100.0),
             cov: None,
+            shape: None,
         },
     );
     source_ids.insert(insert_at, i64::MIN); // sentinel: must never be matched
@@ -309,6 +356,228 @@ fn test_matched_indices_survive_dropped_centroid() {
     }
 }
 
+/// Small single-scale test database used by the non-finite-input tests below.
+fn small_test_db() -> SolverDatabase {
+    let config = GenerateDatabaseConfig {
+        max_fov_deg: 20.0,
+        min_fov_deg: None,
+        star_max_magnitude: Some(6.0),
+        pattern_max_error: 0.005,
+        lattice_field_oversampling: 30,
+        patterns_per_lattice_field: 25,
+        verification_stars_per_fov: 50,
+        multiscale_step: 1.5,
+        epoch_proper_motion_year: Some(2025.0),
+        catalog_nside: 8,
+    };
+    generate_db(&gaia_catalog_path(), &config).expect("Failed to generate database")
+}
+
+/// Noiseless synthetic centroids for the Orion's-belt pointing used by
+/// `test_generate_and_solve` (15° FOV, 1024×1024), brightest first by mass.
+fn orion_synthetic_centroids(db: &SolverDatabase, fov_rad: f32, image_width: u32) -> Vec<Centroid> {
+    let target_ra = 83.0_f32.to_radians();
+    let target_dec = (-1.0_f32).to_radians();
+    let boresight_icrs = Vector3::from_array([
+        target_dec.cos() * target_ra.cos(),
+        target_dec.cos() * target_ra.sin(),
+        target_dec.sin(),
+    ]);
+    let cam_z = boresight_icrs.normalize();
+    let cam_x = Vector3::from_array([0.0, 0.0, 1.0])
+        .cross(&cam_z)
+        .normalize();
+    let cam_y = cam_z.cross(&cam_x);
+    let rot = Matrix3::new([
+        [cam_x[0], cam_x[1], cam_x[2]],
+        [cam_y[0], cam_y[1], cam_y[2]],
+        [cam_z[0], cam_z[1], cam_z[2]],
+    ]);
+    let half_fov = fov_rad / 2.0;
+    let pixel_scale = 1.0 / ((image_width as f32 / 2.0) / (fov_rad / 2.0).tan());
+
+    let mut centroids = Vec::new();
+    for &idx in &db
+        .star_catalog
+        .query_indices_from_uvec(boresight_icrs, half_fov * 1.2)
+    {
+        let sv = &db.star_vectors[idx];
+        let cam_v = rot * Vector3::from_array([sv[0], sv[1], sv[2]]);
+        if cam_v[2] > 0.01 {
+            let (cx_rad, cy_rad) = (cam_v[0] / cam_v[2], cam_v[1] / cam_v[2]);
+            if cx_rad.abs() < half_fov && cy_rad.abs() < half_fov {
+                centroids.push(Centroid {
+                    x: cx_rad / pixel_scale,
+                    y: cy_rad / pixel_scale,
+                    mass: Some(10.0 - db.star_catalog.stars()[idx].mag),
+                    cov: None,
+                    shape: None,
+                });
+            }
+        }
+    }
+    centroids
+}
+
+#[test]
+fn test_calibrate_requires_parity_majority() {
+    let db = small_test_db();
+    let fov = 15.0_f32.to_radians();
+    let size = 1024;
+    let original = orion_synthetic_centroids(&db, fov, size);
+    let mut mirrored = original.clone();
+    for c in &mut mirrored {
+        c.x = -c.x;
+    }
+    let config = SolveConfig {
+        fov_max_error_rad: Some(5.0_f32.to_radians()),
+        ..SolveConfig::new(fov, size, size)
+    };
+    let a = db.solve_from_centroids(&original, &config);
+    let b = db.solve_from_centroids(&mirrored, &config);
+    assert!(!a.as_ref().unwrap().parity_flip);
+    assert!(b.as_ref().unwrap().parity_flip);
+
+    let cal = tetra3::CalibrateConfig {
+        model: tetra3::DistortionModelType::Polynomial { order: 2 },
+        ..Default::default()
+    };
+    let err = tetra3::calibrate_camera(&[&a, &b], &[&original, &mirrored], &db, size, size, &cal)
+        .unwrap_err();
+    assert!(matches!(err, tetra3::Error::InvalidInput(msg) if msg.contains("parity")));
+
+    // A single dissenting image must still be excluded when a majority exists.
+    let result = tetra3::calibrate_camera(
+        &[&a, &b, &b],
+        &[&original, &mirrored, &mirrored],
+        &db,
+        size,
+        size,
+        &cal,
+    )
+    .unwrap();
+    assert!(result.camera_model.parity_flip);
+    assert!(result.n_inliers > 0);
+}
+
+/// `calibrate_camera` must tolerate a non-finite centroid at a *matched*
+/// index (e.g. the caller passes a differently-filtered array than the one
+/// solved). It used to feed NaN through the WCS normal equations and the
+/// pooled polynomial fit and return `Ok` with an all-NaN model.
+#[test]
+fn test_calibrate_tolerates_nan_centroid() {
+    let db = small_test_db();
+    let fov_rad = 15.0_f32.to_radians();
+    let (w, h) = (1024u32, 1024u32);
+    let centroids = orion_synthetic_centroids(&db, fov_rad, w);
+
+    let solve_config = SolveConfig {
+        fov_max_error_rad: Some(5.0_f32.to_radians()),
+        solve_timeout_ms: Some(30_000),
+        ..SolveConfig::new(fov_rad, w, h)
+    };
+    let solution = db
+        .solve_from_centroids(&centroids, &solve_config)
+        .expect("solve should succeed");
+    assert!(solution.matched_centroid_indices.len() >= 6);
+
+    let cal_config = tetra3::CalibrateConfig {
+        model: tetra3::DistortionModelType::Polynomial { order: 2 },
+        ..Default::default()
+    };
+    let sr: tetra3::SolveResult = Ok(solution.clone());
+
+    let clean = tetra3::calibrate_camera(&[&sr], &[&centroids], &db, w, h, &cal_config)
+        .expect("clean calibration");
+
+    // An image size other than the one the image was solved at rescales
+    // every ideal point; it must be an error, not a silently wrong model.
+    assert!(
+        tetra3::calibrate_camera(&[&sr], &[&centroids], &db, w / 2, h, &cal_config).is_err(),
+        "mismatched image size must be rejected"
+    );
+    let no_iters = tetra3::CalibrateConfig {
+        max_iterations: 0,
+        ..cal_config.clone()
+    };
+    assert!(tetra3::calibrate_camera(&[&sr], &[&centroids], &db, w, h, &no_iters).is_err());
+
+    let mut poisoned = centroids.clone();
+    poisoned[solution.matched_centroid_indices[0]].x = f32::NAN;
+    let dirty = tetra3::calibrate_camera(&[&sr], &[&poisoned], &db, w, h, &cal_config)
+        .expect("calibration with one NaN centroid must still succeed");
+
+    dirty
+        .camera_model
+        .validate()
+        .expect("fitted model must validate");
+    assert!(dirty.rmse_after_px.is_finite());
+    assert!(dirty.n_inliers > 0);
+    // Exactly the poisoned match is lost; the fit itself is unchanged.
+    assert!(
+        dirty.n_inliers + 1 >= clean.n_inliers,
+        "{} vs {}",
+        dirty.n_inliers,
+        clean.n_inliers
+    );
+    assert!(
+        (dirty.rmse_after_px - clean.rmse_after_px).abs() < 0.05,
+        "rmse {} vs {}",
+        dirty.rmse_after_px,
+        clean.rmse_after_px
+    );
+    assert!((dirty.camera_model.focal_length_px - clean.camera_model.focal_length_px).abs() < 1e-6);
+}
+
+/// A `Some(NaN)` mass must be treated exactly like `None` (unknown), not fed
+/// into the brightness sort's comparator.
+#[test]
+fn test_nan_mass_treated_as_unknown() {
+    let db = small_test_db();
+    let fov_rad = 15.0_f32.to_radians();
+    let (w, h) = (1024u32, 1024u32);
+    let centroids = orion_synthetic_centroids(&db, fov_rad, w);
+
+    let with_none: Vec<Centroid> = centroids
+        .iter()
+        .enumerate()
+        .map(|(i, c)| Centroid {
+            mass: if i % 3 == 0 { None } else { c.mass },
+            ..*c
+        })
+        .collect();
+    let with_nan: Vec<Centroid> = centroids
+        .iter()
+        .enumerate()
+        .map(|(i, c)| Centroid {
+            mass: if i % 3 == 0 { Some(f32::NAN) } else { c.mass },
+            ..*c
+        })
+        .collect();
+
+    let solve_config = SolveConfig {
+        fov_max_error_rad: Some(5.0_f32.to_radians()),
+        solve_timeout_ms: Some(30_000),
+        ..SolveConfig::new(fov_rad, w, h)
+    };
+    let a = db
+        .solve_from_centroids(&with_none, &solve_config)
+        .expect("solve with None masses");
+    let b = db
+        .solve_from_centroids(&with_nan, &solve_config)
+        .expect("solve with NaN masses");
+
+    assert_eq!(a.matched_centroid_indices, b.matched_centroid_indices);
+    assert_eq!(a.matched_catalog_ids, b.matched_catalog_ids);
+    let qa = a.qicrs2cam.to_rotation_matrix();
+    let qb = b.qicrs2cam.to_rotation_matrix();
+    for r in 0..3 {
+        for c in 0..3 {
+            assert!((qa[(r, c)] - qb[(r, c)]).abs() < 1e-6);
+        }
+    }
+}
+
 /// Solve a mirrored (parity-flipped) synthetic field end to end.
 ///
 /// Regression test: the finalize path used to rebuild the rotation with a
@@ -320,7 +589,9 @@ fn test_matched_indices_survive_dropped_centroid() {
 /// refinement → quaternion / residuals / pixel_to_world.
 #[test]
 fn test_parity_flipped_solve() {
-    let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .is_test(true)
+        .try_init();
 
     let config = GenerateDatabaseConfig {
         max_fov_deg: 20.0,
@@ -334,8 +605,7 @@ fn test_parity_flipped_solve() {
         epoch_proper_motion_year: Some(2025.0),
         catalog_nside: 8,
     };
-    let db = SolverDatabase::generate_from_gaia(&gaia_catalog_path(), &config)
-        .expect("Failed to generate database");
+    let db = generate_db(&gaia_catalog_path(), &config).expect("Failed to generate database");
 
     // A non-trivial roll matters: the broken branch also depended on θ.
     let ra = 83.0_f32.to_radians();
@@ -519,6 +789,7 @@ fn generate_centroids_with_noise(
                     y: cy_rad / pixel_scale + ny,
                     mass: Some(10.0 - db.star_catalog.stars()[idx].mag),
                     cov: None,
+                    shape: None,
                 });
             }
         }
@@ -549,7 +820,9 @@ fn generate_centroids(
 /// Solve 1000 random orientations with a 10° FOV camera and report statistics.
 #[test]
 fn test_statistical_1000_random_orientations() {
-    let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+        .is_test(true)
+        .try_init();
 
     // ── Build database for 10° FOV ──
     let config = GenerateDatabaseConfig {
@@ -565,8 +838,7 @@ fn test_statistical_1000_random_orientations() {
         catalog_nside: 8,
     };
 
-    let db = SolverDatabase::generate_from_gaia(&gaia_catalog_path(), &config)
-        .expect("Failed to generate database");
+    let db = generate_db(&gaia_catalog_path(), &config).expect("Failed to generate database");
 
     println!("\n══════════════════════════════════════════════════════════════");
     println!(
@@ -682,6 +954,9 @@ fn test_statistical_1000_random_orientations() {
                     all_solve_times_ms.push(fail.solve_time_ms);
                 }
                 SolveStatus::TooFew => n_too_few += 1,
+                SolveStatus::InvalidConfig => {
+                    panic!("statistical trials use a valid config; got InvalidConfig")
+                }
             },
         }
 
@@ -812,9 +1087,13 @@ fn test_statistical_1000_random_orientations() {
     );
 }
 
+// File API (`save_to_file` / `load_from_file`) exists only with `std`.
+#[cfg(feature = "std")]
 #[test]
 fn test_save_and_load_database() {
-    let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+        .is_test(true)
+        .try_init();
 
     let config = GenerateDatabaseConfig {
         max_fov_deg: 12.0,
@@ -829,8 +1108,7 @@ fn test_save_and_load_database() {
         catalog_nside: 16,
     };
 
-    let db = SolverDatabase::generate_from_gaia(&gaia_catalog_path(), &config)
-        .expect("Failed to generate database");
+    let db = generate_db(&gaia_catalog_path(), &config).expect("Failed to generate database");
 
     // Save to a temporary file
     let tmp_path = "temp_db.bin";
@@ -844,14 +1122,108 @@ fn test_save_and_load_database() {
     assert_eq!(db.props.num_patterns, loaded_db.props.num_patterns);
     assert_eq!(db.pattern_catalog.len(), loaded_db.pattern_catalog.len());
 
+    // The file carries the format header (version 2). A bare payload with no
+    // header is read as a legacy version-1 file (the unit tests in
+    // `solver::database` cover real v1 payloads); a headerless *current*
+    // payload is not one, and must fail cleanly rather than mis-decode.
+    let bytes = std::fs::read(tmp_path).expect("read saved database");
+    assert_eq!(
+        &bytes[..4],
+        b"T3DB",
+        "saved database must start with the magic"
+    );
+    let from_header = SolverDatabase::from_bytes(&bytes).expect("header payload must load");
+    assert_eq!(from_header.pattern_catalog.len(), db.pattern_catalog.len());
+    let bare = postcard::to_allocvec(&db).expect("bare postcard payload");
+    assert!(
+        SolverDatabase::from_bytes(&bare).is_err(),
+        "a headerless current-format payload is not a legacy file"
+    );
+
     // Clean up temporary file
     std::fs::remove_file(tmp_path).expect("Failed to delete temporary file");
+
+    // ── Corruption is rejected at load, not deferred to a mid-solve panic ──
+    // Each tampered database decodes cleanly through postcard; without
+    // validate() the inconsistency only surfaces as an out-of-bounds index
+    // (or unbounded key enumeration) during solve_from_centroids.
+    let n_stars = db.star_catalog.len() as u32;
+
+    let mut tampered = db.clone();
+    tampered.star_vectors.truncate(db.star_vectors.len() / 2);
+    assert!(
+        tampered.validate().is_err(),
+        "truncated star_vectors must fail validation"
+    );
+
+    let mut tampered = db.clone();
+    tampered.star_catalog_ids.push(0);
+    assert!(
+        tampered.validate().is_err(),
+        "over-long star_catalog_ids must fail validation"
+    );
+
+    let mut tampered = db.clone();
+    let mut dense = tampered.pattern_catalog.to_dense();
+    let slot = dense
+        .iter()
+        .position(|e| !e.is_empty())
+        .expect("generated database has at least one pattern");
+    dense[slot].star_indices = [n_stars, 0, 0, 0];
+    tampered.pattern_catalog = tetra3::solver::PatternCatalog::from_dense(&dense);
+    assert!(
+        tampered.validate().is_err(),
+        "pattern entry indexing past the star table must fail validation"
+    );
+
+    let mut tampered = db.clone();
+    tampered.props.pattern_bins = u32::MAX; // would explode key enumeration
+    assert!(
+        tampered.validate().is_err(),
+        "pattern_bins inconsistent with pattern_max_error must fail validation"
+    );
+
+    // An invalid solve config fails fast with InvalidConfig instead of
+    // burning the search to a guaranteed NoMatch (or warn-and-proceed).
+    let dummy_centroids: Vec<Centroid> = (0..6)
+        .map(|i| Centroid {
+            x: 40.0 * i as f32 - 100.0,
+            y: 25.0 * i as f32 - 60.0,
+            mass: Some(100.0),
+            cov: None,
+            shape: None,
+        })
+        .collect();
+    let fail = db
+        .solve_from_centroids(&dummy_centroids, &SolveConfig::default())
+        .expect_err("placeholder camera model must not solve");
+    assert_eq!(fail.status, SolveStatus::InvalidConfig);
+    let mut bad_cfg = SolveConfig::new(20.0_f32.to_radians(), 1024, 768);
+    bad_cfg.match_radius = f32::NAN;
+    let fail = db
+        .solve_from_centroids(&dummy_centroids, &bad_cfg)
+        .expect_err("NaN match_radius must not solve");
+    assert_eq!(fail.status, SolveStatus::InvalidConfig);
+
+    // And end-to-end: a bit-flipped file either fails to decode (postcard) or
+    // fails validation — it must never load successfully with corrupt indices.
+    let bad_path = "temp_db_corrupt.bin";
+    tampered.star_vectors.truncate(3);
+    let bytes = tampered.to_bytes().expect("serialize tampered db");
+    std::fs::write(bad_path, &bytes).expect("write corrupt db");
+    assert!(
+        SolverDatabase::load_from_file(bad_path).is_err(),
+        "corrupt database file must be rejected at load"
+    );
+    std::fs::remove_file(bad_path).ok();
 }
 
 /// Solve 1000 random orientations with a 10° FOV camera and 4"/axis centroid noise.
 #[test]
 fn test_statistical_1000_noisy_centroids() {
-    let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+        .is_test(true)
+        .try_init();
 
     let noise_sigma_arcsec = 4.0;
 
@@ -869,8 +1241,7 @@ fn test_statistical_1000_noisy_centroids() {
         catalog_nside: 16,
     };
 
-    let db = SolverDatabase::generate_from_gaia(&gaia_catalog_path(), &config)
-        .expect("Failed to generate database");
+    let db = generate_db(&gaia_catalog_path(), &config).expect("Failed to generate database");
 
     println!("\n══════════════════════════════════════════════════════════════");
     println!(
@@ -1010,6 +1381,9 @@ fn test_statistical_1000_noisy_centroids() {
                     all_solve_times_ms.push(fail.solve_time_ms);
                 }
                 SolveStatus::TooFew => n_too_few += 1,
+                SolveStatus::InvalidConfig => {
+                    panic!("statistical trials use a valid config; got InvalidConfig")
+                }
             },
         }
 
@@ -1167,8 +1541,8 @@ fn test_statistical_1000_noisy_centroids() {
 /// (and ideally faster).
 #[test]
 fn test_tracking_with_attitude_hint() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "warn".into()))
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+        .is_test(true)
         .try_init();
 
     // Small DB matching test_generate_and_solve so it builds quickly.
@@ -1185,8 +1559,7 @@ fn test_tracking_with_attitude_hint() {
         catalog_nside: 8,
     };
 
-    let db = SolverDatabase::generate_from_gaia(&gaia_catalog_path(), &config)
-        .expect("Failed to generate database");
+    let db = generate_db(&gaia_catalog_path(), &config).expect("Failed to generate database");
 
     let fov_rad = 15.0_f32.to_radians();
     let half_fov = fov_rad / 2.0;
@@ -1351,10 +1724,13 @@ fn test_tracking_with_attitude_hint() {
 /// ```sh
 /// cargo test --release --test integration_test test_multiscale_database -- --ignored --nocapture
 /// ```
+#[cfg(feature = "std")] // uses save_to_file / load_from_file
 #[test]
 #[ignore = "slow: generates a multi-GB pattern catalog; run with --ignored"]
 fn test_multiscale_database() {
-    let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .is_test(true)
+        .try_init();
 
     let config = GenerateDatabaseConfig {
         max_fov_deg: 5.0,
@@ -1371,8 +1747,7 @@ fn test_multiscale_database() {
 
     let catalog_path = test_data::ensure_test_file("data/gaia_merged.bin");
     println!("Generating multiscale database 0.5°–5°…");
-    let db = SolverDatabase::generate_from_gaia(&catalog_path, &config)
-        .expect("multiscale database generation");
+    let db = generate_db(&catalog_path, &config).expect("multiscale database generation");
 
     let total_slots = db.pattern_catalog.len();
     println!(
@@ -1392,4 +1767,210 @@ fn test_multiscale_database() {
     assert_eq!(loaded.props.num_patterns, db.props.num_patterns);
 
     std::fs::remove_file(tmp_path).ok();
+}
+
+/// `max_patterns_checked` bounds the lost-in-space search by work rather
+/// than wall time: a field of random centroids never matches, and a tiny
+/// budget ends the search with `Timeout` deterministically — no clock
+/// involved — while `Some(0)` is rejected up front as `InvalidConfig`.
+#[test]
+fn test_pattern_budget_reports_timeout() {
+    fn centroid(x: f32, y: f32) -> Centroid {
+        Centroid {
+            x,
+            y,
+            mass: None,
+            cov: None,
+            shape: None,
+        }
+    }
+
+    let config = GenerateDatabaseConfig {
+        max_fov_deg: 20.0,
+        min_fov_deg: None,
+        star_max_magnitude: Some(6.0),
+        pattern_max_error: 0.005,
+        lattice_field_oversampling: 30,
+        patterns_per_lattice_field: 25,
+        verification_stars_per_fov: 50,
+        multiscale_step: 1.5,
+        epoch_proper_motion_year: Some(2025.0),
+        catalog_nside: 8,
+    };
+    let db = generate_db(&gaia_catalog_path(), &config).expect("Failed to generate database");
+
+    let mut rng = StdRng::seed_from_u64(42);
+    let image_width = 1024u32;
+    let centroids: Vec<Centroid> = (0..16)
+        .map(|_| {
+            centroid(
+                (rng.random::<f32>() - 0.5) * image_width as f32,
+                (rng.random::<f32>() - 0.5) * image_width as f32,
+            )
+        })
+        .collect();
+
+    // Generous wall-clock so the *pattern* budget is what trips.
+    let base = || SolveConfig {
+        solve_timeout_ms: Some(60_000),
+        fov_max_error_rad: Some(2.0_f32.to_radians()),
+        ..SolveConfig::new(15.0_f32.to_radians(), image_width, image_width)
+    };
+
+    let budgeted = SolveConfig {
+        max_patterns_checked: Some(3),
+        ..base()
+    };
+    let err = db
+        .solve_from_centroids(&centroids, &budgeted)
+        .expect_err("random centroids must not solve");
+    assert_eq!(err.status, SolveStatus::Timeout);
+    assert!(
+        err.solve_time_ms < 1000.0,
+        "3-pattern budget should end the search almost immediately, took {} ms",
+        err.solve_time_ms
+    );
+
+    // Unbounded budget on the same field exhausts the combinations instead.
+    let unbounded = SolveConfig {
+        max_patterns_checked: None,
+        ..base()
+    };
+    let err = db
+        .solve_from_centroids(&centroids, &unbounded)
+        .expect_err("random centroids must not solve");
+    assert_eq!(err.status, SolveStatus::NoMatch);
+
+    let zero = SolveConfig {
+        max_patterns_checked: Some(0),
+        ..base()
+    };
+    let err = db
+        .solve_from_centroids(&centroids, &zero)
+        .expect_err("zero budget is an invalid config");
+    assert_eq!(err.status, SolveStatus::InvalidConfig);
+}
+
+/// Calibration must correct stellar aberration with the velocity each solve
+/// recorded: the differential aberration across a frame (≈ 1e-4 of the
+/// field) is otherwise fitted as lens distortion or left in the residuals.
+/// Synthetic sky: catalog positions aberrated for a 30 km/s observer,
+/// projected through an ideal pinhole (no distortion), solved with the
+/// velocity given, then calibrated (a) with the recorded velocity and (b)
+/// with it stripped from the solutions.
+#[test]
+fn test_calibration_corrects_aberration_per_image() {
+    let db = small_test_db();
+    let fov_rad = 15.0_f32.to_radians();
+    let (w, h) = (2048u32, 2048u32);
+    let half_fov = fov_rad / 2.0;
+    let pixel_scale = 1.0 / ((w as f32 / 2.0) / half_fov.tan());
+    let velocity = [0.0f64, 30.0, 0.0]; // km/s, ICRS
+    let c_km_s = 299_792.458f64;
+    let beta = [
+        velocity[0] / c_km_s,
+        velocity[1] / c_km_s,
+        velocity[2] / c_km_s,
+    ];
+
+    // Two pointings on the sky where the velocity is nearly transverse
+    // (largest differential aberration): boresights near ±X.
+    let pointings = [
+        (0.0f32, 5.0f32.to_radians(), 0.3f32),
+        (0.2f32, -8.0f32.to_radians(), 1.1f32),
+    ];
+    let mut solve_results: Vec<tetra3::SolveResult> = Vec::new();
+    let mut stripped: Vec<tetra3::SolveResult> = Vec::new();
+    let mut centroid_sets: Vec<Vec<Centroid>> = Vec::new();
+    for &(ra, dec, roll) in &pointings {
+        let rot = rotation_from_ra_dec_roll(ra, dec, roll);
+        let mut centroids = Vec::new();
+        for (i, sv) in db.star_vectors.iter().enumerate() {
+            // Apparent direction: s' = (s + β) / |s + β|.
+            let a = [
+                sv[0] as f64 + beta[0],
+                sv[1] as f64 + beta[1],
+                sv[2] as f64 + beta[2],
+            ];
+            let n = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+            let v = rot
+                * Vector3::from_array([(a[0] / n) as f32, (a[1] / n) as f32, (a[2] / n) as f32]);
+            if v[2] > 0.01 {
+                let (cx, cy) = (v[0] / v[2], v[1] / v[2]);
+                if cx.abs() < half_fov && cy.abs() < half_fov {
+                    centroids.push(Centroid {
+                        x: cx / pixel_scale,
+                        y: cy / pixel_scale,
+                        mass: Some(10.0 - db.star_catalog.stars()[i].mag),
+                        cov: None,
+                        shape: None,
+                    });
+                }
+            }
+        }
+        let config = SolveConfig {
+            fov_max_error_rad: Some(2.0_f32.to_radians()),
+            solve_timeout_ms: Some(30_000),
+            observer_velocity_km_s: Some(velocity),
+            ..SolveConfig::new(fov_rad, w, h)
+        };
+        let solution = db
+            .solve_from_centroids(&centroids, &config)
+            .expect("aberrated field should solve");
+        assert_eq!(solution.observer_velocity_km_s, Some(velocity));
+        let mut without = solution.clone();
+        without.observer_velocity_km_s = None;
+        solve_results.push(Ok(solution));
+        stripped.push(Ok(without));
+        centroid_sets.push(centroids);
+    }
+
+    let cal_config = tetra3::CalibrateConfig {
+        model: tetra3::DistortionModelType::Polynomial { order: 3 },
+        ..Default::default()
+    };
+    let cents: Vec<&[Centroid]> = centroid_sets.iter().map(|c| c.as_slice()).collect();
+    for n_images in [1usize, 2] {
+        let with: Vec<&tetra3::SolveResult> = solve_results.iter().take(n_images).collect();
+        let without: Vec<&tetra3::SolveResult> = stripped.iter().take(n_images).collect();
+        let corrected = tetra3::calibrate_camera(&with, &cents[..n_images], &db, w, h, &cal_config)
+            .expect("calibration with recorded velocity");
+        let uncorrected =
+            tetra3::calibrate_camera(&without, &cents[..n_images], &db, w, h, &cal_config)
+                .expect("calibration without velocity");
+        // Bias of the fitted model relative to an ideal pinhole at its own
+        // focal length: the polynomial's order-0/1 terms absorb a uniform
+        // shift and a linear stretch, so the aberration shows up here, not
+        // in the residual.
+        let model_bias = |cam: &tetra3::CameraModel| -> f64 {
+            let f = cam.focal_length_px;
+            let hw = w as f64 / 2.0;
+            let hh = h as f64 / 2.0;
+            [(0.0, 0.0), (hw, hh), (-hw, hh), (hw, -hh), (-hw, -hh)]
+                .iter()
+                .map(|&(x, y)| {
+                    let (px, py) = cam.tanplane_to_pixel(x / f, y / f);
+                    ((px - x).powi(2) + (py - y).powi(2)).sqrt()
+                })
+                .fold(0.0, f64::max)
+        };
+        let bias_with = model_bias(&corrected.camera_model);
+        let bias_without = model_bias(&uncorrected.camera_model);
+        println!(
+            "{n_images} image(s): model bias with velocity {bias_with:.4} px, without {bias_without:.4} px \
+             (rmse after {:.4} / {:.4})",
+            corrected.rmse_after_px, uncorrected.rmse_after_px
+        );
+        // With the recorded velocity the sky is a perfect pinhole.
+        assert!(bias_with < 0.03, "corrected model bias {bias_with} px");
+        // Without it: the single-image path fits the uniform shift (~20″,
+        // 0.75 px here) into the optical center; the multi-image path
+        // re-fits each attitude and is left with the differential part
+        // (~1e-4 of the field, a few hundredths of a pixel at the corners).
+        let min_bias = if n_images == 1 { 0.3 } else { 0.02 };
+        assert!(
+            bias_without > min_bias && bias_without > 20.0 * bias_with,
+            "stripping the velocity should bias the model: {bias_without} px vs {bias_with} px"
+        );
+    }
 }

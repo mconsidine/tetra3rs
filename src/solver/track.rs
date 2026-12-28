@@ -12,20 +12,22 @@
 //! 4. If enough unique matches exist, run Wahba SVD for a refined rotation.
 //! 5. Hand off to the same verification + WCS refine path used by the LIS solver.
 //!
-//! This succeeds with as few as 3 matched stars (LIS needs 4) and is robust to
+//! This succeeds with as few as 3 matched stars (LIS needs at least 5) and is robust to
 //! pattern-hash failures from sparse / low-SNR fields.
 
-use std::time::Instant;
+use super::clock::Instant;
+use crate::prelude::*;
 
+use log::debug;
 use numeris::Vector3;
-use tracing::debug;
 
 use crate::{Centroid, Quaternion};
 
-use super::solve::{
-    centroid_unit_vectors, diagonal_factor, failure, find_centroid_matches,
-    sort_indices_by_brightness, wahba_rotation,
+use super::preprocess::{
+    centroid_sigma_px, centroid_unit_vectors, sort_indices_by_brightness, CentroidVectors,
 };
+use super::solve::{failure, wahba_rotation, StarVectors};
+use super::verify::{diagonal_factor, find_centroid_matches, VerifyStage};
 use super::{SolveConfig, SolveResult, SolveStatus, SolverDatabase};
 
 /// Minimum unique correspondences required to attempt the SVD step.
@@ -44,7 +46,7 @@ impl SolverDatabase {
     pub(crate) fn solve_with_hint(
         &self,
         preprocessed: &[Centroid],
-        star_vectors: &[[f32; 3]],
+        star_vectors: StarVectors<'_>,
         config: &SolveConfig,
         hint: &Quaternion,
         t0: Instant,
@@ -54,12 +56,8 @@ impl SolverDatabase {
         let parity_sign: f32 = if parity_flip { -1.0 } else { 1.0 };
 
         // True pinhole pixel scale (1/f) from the camera model — the single
-        // source of camera geometry. Zero means the model is the unconfigured
-        // placeholder, so a hinted solve is impossible.
-        let pixel_scale: f32 = config.pixel_scale();
-        if pixel_scale <= 0.0 {
-            return failure(SolveStatus::NoMatch, t0);
-        }
+        // source of camera geometry (validated by `SolveConfig::validate`).
+        let pixel_scale = cam.pixel_scale() as f32;
         let fov_rad = config.fov_estimate_rad();
 
         if preprocessed.len() < MIN_HINT_MATCHES {
@@ -107,7 +105,7 @@ impl SolverDatabase {
         let half_h = (config.image_height() as f32 / 2.0 + 4.0) * pixel_scale;
         let mut projected: Vec<(usize, f32, f32)> = Vec::with_capacity(nearby_inds.len());
         for &cat_idx in &nearby_inds {
-            let sv = &star_vectors[cat_idx];
+            let sv = star_vectors.get(cat_idx);
             let icrs_v = Vector3::from_array([sv[0], sv[1], sv[2]]);
             let cam_v = r_hint * icrs_v;
             if cam_v[2] > 0.0 {
@@ -157,11 +155,11 @@ impl SolverDatabase {
         // A failed SVD (degenerate cross-covariance) or a negative determinant
         // (likely parity mismatch) both bail — the caller may still fall back
         // to LIS.
-        let Some(rotation_matrix) = wahba_rotation(
-            initial_matches
-                .iter()
-                .map(|&(cent_idx, cat_idx)| (&centroid_vectors[cent_idx], &star_vectors[cat_idx])),
-        ) else {
+        let Some(rotation_matrix) =
+            wahba_rotation(initial_matches.iter().map(|&(cent_idx, cat_idx)| {
+                (centroid_vectors[cent_idx], star_vectors.get(cat_idx))
+            }))
+        else {
             return failure(SolveStatus::NoMatch, t0);
         };
         let det = rotation_matrix.det();
@@ -170,24 +168,28 @@ impl SolverDatabase {
         }
 
         // ── Verification (same path as LIS) ──
-        // `hypothesis_matches = 0`: the attitude hypothesis comes from the
-        // caller's hint, not from any of the tested centroids, so every match
-        // is independent evidence.
+        // No pattern stars to exclude. The SVD above used the initial
+        // matches, so these observations can also have influenced the fit.
+        let sigma_px = centroid_sigma_px(preprocessed, &sorted_indices);
         let (verify_matches, prob_mismatch) = self.verify_attitude(
             &rotation_matrix,
-            &centroid_vectors,
+            CentroidVectors {
+                pixel_scale,
+                parity_flip,
+                data: &centroid_vectors,
+            },
             match_centroid_count,
             fov_rad,
             config,
             star_vectors,
-            0,
-            None,
+            &[],
+            &sigma_px,
+            VerifyStage::Coarse,
             &mut match_xy,
             &mut match_scratch,
         );
 
-        // Same false-positive probability test as LIS, but without any
-        // multiple-comparison correction (a single candidate is tested).
+        // A single candidate needs no candidate-index penalty.
         if prob_mismatch >= config.match_threshold {
             debug!(
                 "Tracking: verification rejected (matches={}, prob={:.2e})",

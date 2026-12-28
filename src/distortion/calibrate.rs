@@ -4,29 +4,28 @@
 //! distortion model — either SIP polynomial or Brown-Conrady radial — to the
 //! matched star pairs. Selected via [`CalibrateConfig::model`].
 //!
-//! For each model, single-image calibration delegates to the standalone fitter
-//! ([`fit_polynomial_distortion`](super::fit::fit_polynomial_distortion) /
-//! [`fit_radial_distortion`](super::fit::fit_radial_distortion)). Multi-image
-//! calibration uses alternating per-image attitude refinement (via WCS refine)
-//! and a global fit, which correctly handles different per-image pointings.
+//! Both paths pool matched `(observed, ideal)` points and run the shared
+//! sigma-clipped fitter ([`fit_pooled`](super::fit::fit_pooled)). Single-image
+//! calibration projects the ideal points with the solve's own attitude;
+//! multi-image calibration alternates per-image attitude refinement (via WCS
+//! refine) with the global fit, which correctly handles different per-image
+//! pointings.
 
+use crate::prelude::*;
+use log::debug;
 use numeris::Matrix3;
-use tracing::debug;
 
 use crate::camera_model::CameraModel;
 use crate::centroid::Centroid;
-use crate::distortion::fit::{
-    fit_polynomial_distortion, fit_radial_distortion, DistortionFitConfig,
-};
+use crate::solver::solve::StarVectors;
 use crate::solver::wcs_refine;
 use crate::solver::{focal_length_from_fov, pixel_scale_from_fov, SolveResult, SolverDatabase};
 
 use super::fit::{
-    build_id_lookup, compute_corrected_rmse, fit_polynomial_sigma_clip,
-    fit_radial_centered_sigma_clip, intrinsics_residuals, masked_rms, matched_pairs,
-    project_to_matched_point, MatchedPoint, MIN_RADIAL_POINTS,
+    build_id_lookup, fit_pooled, matched_pairs, min_points, project_matches, DistortionFitConfig,
+    MatchedPoint,
 };
-use super::polynomial::{num_coeffs, PolynomialDistortion};
+use super::polynomial::PolynomialDistortion;
 use super::Distortion;
 
 /// Distortion model selector for [`calibrate_camera`].
@@ -36,10 +35,10 @@ pub enum DistortionModelType {
     /// distortion including tangential/decentering — preferred for off-axis
     /// CCDs and astronomy WCS.
     Polynomial { order: u32 },
-    /// Brown-Conrady radial `(k1, k2, k3)`. Three parameters total —
-    /// well-conditioned with few matches; the standard model in computer-vision
-    /// camera calibration. Assumes distortion is symmetric about the optical
-    /// center.
+    /// Brown-Conrady radial `(k1, k2, k3)` + tangential `(p1, p2)`, with the
+    /// optical center and a focal-scale factor fit jointly (8 parameters) —
+    /// the standard model in computer-vision camera calibration. Assumes the
+    /// radial term is symmetric about the fitted optical axis.
     Radial,
 }
 
@@ -74,13 +73,11 @@ impl Default for CalibrateConfig {
 }
 
 impl From<&CalibrateConfig> for DistortionFitConfig {
-    /// The fitter settings a calibration run passes down: the calibration's
-    /// sigma-clip parameters plus the default stage-2 recovery threshold.
+    /// The fitter settings a calibration run passes down.
     fn from(config: &CalibrateConfig) -> Self {
         Self {
             sigma_clip: config.sigma_clip,
             max_iterations: config.max_iterations,
-            ..Default::default()
         }
     }
 }
@@ -104,9 +101,15 @@ pub struct CalibrateResult {
 
 /// Calibrate a camera model from one or more plate-solve results.
 ///
-/// Each solve result must have `status == MatchFound` and provide matched catalog IDs
-/// and centroid indices. The corresponding centroid arrays must be provided in the same
-/// order.
+/// Failed solves (`Err`) in `solve_results` are skipped; each successful one
+/// provides matched catalog IDs and centroid indices into the corresponding
+/// entry of `centroids` (same order). Each image's catalog positions are
+/// aberration-corrected with the observer velocity its solve recorded
+/// ([`Solution::observer_velocity_km_s`](crate::solver::Solution::observer_velocity_km_s)),
+/// so the differential aberration across the frame (≈ 1e-4 of the field,
+/// 0.15 px at the corners of a 2048 px sensor) is not fitted as lens
+/// distortion — and images taken at different velocities do not pull the
+/// shared model in different directions.
 ///
 /// The distortion model fit is controlled by [`CalibrateConfig::model`] —
 /// SIP polynomial (default) or radial Brown-Conrady. For a single image, the
@@ -129,9 +132,11 @@ pub struct CalibrateResult {
 /// # Errors
 ///
 /// Returns [`Error::InvalidInput`](crate::Error::InvalidInput) when the input
-/// carries no successful solves, when no solves agree on parity, or when too
-/// few matched points remain for any distortion fit to complete — cases that
-/// would otherwise yield a fabricated (identity / infinite-RMSE) camera model.
+/// carries no successful solves, when `image_width` / `image_height` differ
+/// from the size the images were solved at, when successful solves tie on parity,
+/// or when too few matched points remain for any distortion fit to complete
+/// (or the radial fit never converges) — cases that would otherwise yield a
+/// fabricated (identity / infinite-RMSE) camera model.
 pub fn calibrate_camera(
     solve_results: &[&SolveResult],
     centroids: &[&[Centroid]],
@@ -140,16 +145,38 @@ pub fn calibrate_camera(
     image_height: u32,
     config: &CalibrateConfig,
 ) -> crate::Result<CalibrateResult> {
-    assert_eq!(
-        solve_results.len(),
-        centroids.len(),
-        "solve_results and centroids must have the same length"
-    );
+    if solve_results.len() != centroids.len() {
+        return Err(crate::Error::InvalidInput(format!(
+            "calibrate_camera: solve_results ({}) and centroids ({}) must have the same length",
+            solve_results.len(),
+            centroids.len()
+        )));
+    }
     if let DistortionModelType::Polynomial { order } = config.model {
-        assert!(
-            (2..=6).contains(&order),
-            "polynomial order must be in [2, 6]"
-        );
+        if !(2..=6).contains(&order) {
+            return Err(crate::Error::InvalidInput(format!(
+                "calibrate_camera: polynomial order must be in [2, 6], got {order}"
+            )));
+        }
+    }
+
+    if config.max_iterations == 0 {
+        return Err(crate::Error::InvalidInput(
+            "calibrate_camera: max_iterations must be >= 1".into(),
+        ));
+    }
+    // The ideal star positions are projected with `image_width`; if it is
+    // not the width the images were solved at, every point is rescaled and
+    // the fit absorbs the error as a bogus focal length / distortion.
+    for sol in solve_results.iter().filter_map(|sr| sr.as_ref().ok()) {
+        let cam = &sol.camera_model;
+        if (cam.image_width, cam.image_height) != (image_width, image_height) {
+            return Err(crate::Error::InvalidInput(format!(
+                "calibrate_camera: image size {image_width}x{image_height} does not match \
+                 the {}x{} the images were solved at",
+                cam.image_width, cam.image_height
+            )));
+        }
     }
 
     // Count valid (successful) solves. With none, there is no attitude/FOV to
@@ -161,7 +188,7 @@ pub fn calibrate_camera(
         ));
     }
 
-    if n_valid == 1 {
+    let result = if n_valid == 1 {
         single_image_calibrate(
             solve_results,
             centroids,
@@ -169,7 +196,7 @@ pub fn calibrate_camera(
             image_width,
             image_height,
             config,
-        )
+        )?
     } else {
         multi_image_calibrate(
             solve_results,
@@ -178,8 +205,17 @@ pub fn calibrate_camera(
             image_width,
             image_height,
             config,
-        )
-    }
+        )?
+    };
+
+    // The fitters guard their own inputs, but a model that fails the same
+    // invariants every load path enforces must never be handed back as `Ok`.
+    result.camera_model.validate().map_err(|e| {
+        crate::Error::InvalidInput(format!(
+            "calibrate_camera: fitted camera model is invalid ({e})"
+        ))
+    })?;
+    Ok(result)
 }
 
 /// Extract optical center offset from polynomial order-0 terms into crpix.
@@ -211,12 +247,16 @@ fn extract_crpix(distortion: Distortion) -> ([f64; 2], Distortion) {
             let new_poly = PolynomialDistortion::new(poly.order, poly.scale, a, b);
             ([crpix_x, crpix_y], Distortion::Polynomial(new_poly))
         }
-        other => ([0.0, 0.0], other),
+        // Matched explicitly (no catch-all) so a future variant carrying its
+        // own optical-center offset is caught by the compiler here.
+        Distortion::None => ([0.0, 0.0], Distortion::None),
+        Distortion::Radial(r) => ([0.0, 0.0], Distortion::Radial(r)),
     }
 }
 
-/// Single-image calibration: pools matched points and runs the appropriate
-/// sigma-clipped fitter. The caller guarantees at least one successful solve.
+/// Single-image calibration: projects the solve's matched stars with its own
+/// attitude and FOV, then runs the shared pooled fitter. The caller guarantees
+/// exactly one successful solve.
 fn single_image_calibrate(
     solve_results: &[&SolveResult],
     centroids: &[&[Centroid]],
@@ -225,75 +265,103 @@ fn single_image_calibrate(
     image_height: u32,
     config: &CalibrateConfig,
 ) -> crate::Result<CalibrateResult> {
-    let fit_config = DistortionFitConfig::from(config);
-
-    let fit_result = match config.model {
-        DistortionModelType::Polynomial { order } => fit_polynomial_distortion(
-            solve_results,
-            centroids,
-            database,
-            image_width,
-            order,
-            &fit_config,
-        ),
-        DistortionModelType::Radial => {
-            fit_radial_distortion(solve_results, centroids, database, image_width, &fit_config)
-        }
-    };
-
-    // FOV and parity come from the (caller-guaranteed) successful solve.
-    let first_solution = solve_results
+    let (solution, cents) = solve_results
         .iter()
-        .find_map(|sr| sr.as_ref().ok())
+        .zip(centroids)
+        .find_map(|(sr, cents)| sr.as_ref().ok().map(|sol| (sol, *cents)))
         .ok_or_else(|| {
             crate::Error::InvalidInput("calibrate_camera: no successful solves in input".into())
         })?;
-    let fov_rad = first_solution.fov_rad;
-    let parity_flip = first_solution.parity_flip;
+    let fov_rad = solution.fov_rad;
+    let parity_flip = solution.parity_flip;
+    let parity_sign: f64 = if parity_flip { -1.0 } else { 1.0 };
+
+    // Ideal points from the solve's own attitude at the true pinhole pixel
+    // scale (1/f) implied by its FOV.
+    let id_to_idx = build_id_lookup(database);
+    let mut points: Vec<MatchedPoint> = Vec::new();
+    project_matches(
+        solution.qicrs2cam.to_rotation_matrix(),
+        matched_pairs(solution, cents.len(), &id_to_idx),
+        cents,
+        StarVectors::with_observer_velocity(
+            &database.star_vectors,
+            solution.observer_velocity_km_s,
+        ),
+        parity_sign,
+        pixel_scale_from_fov(image_width, fov_rad as f64),
+        &mut points,
+    );
+
+    let scale = image_width as f64 / 2.0;
+    let fit_config = DistortionFitConfig::from(config);
+    let fit = fit_pooled(&points, config.model, scale, &fit_config).ok_or_else(|| {
+        crate::Error::InvalidInput(format!(
+            "calibrate_camera: a {:?} distortion fit needs at least {} matched points \
+             and a convergent fit; got {} points",
+            config.model,
+            min_points(config.model),
+            points.len(),
+        ))
+    })?;
 
     // Anchor focal length implied by the solve FOV (tan-consistent with the
-    // ideal-point projection inside the fitters), corrected by the
-    // jointly-fit linear scale term (1.0 for polynomial fits).
+    // ideal-point projection above), corrected by the jointly-fit linear
+    // scale term (1.0 for polynomial fits).
     let f_anchor = focal_length_from_fov(image_width, fov_rad as f64);
-    let focal_length_px = f_anchor * fit_result.focal_scale;
+    let focal_length_px = f_anchor * fit.focal_scale;
 
     // Polynomial: extract crpix from the polynomial's order-0 terms.
     // Radial: the jointly-fit optical-axis position stays inside the model
     //         (RadialDistortion::center), so extract_crpix leaves crpix [0, 0].
-    let (crpix, distortion) = extract_crpix(fit_result.model);
-
-    let cam = CameraModel {
-        focal_length_px,
-        image_width,
-        image_height,
-        crpix,
-        parity_flip,
-        distortion,
-    };
+    let n_inliers = fit.n_inliers();
+    let (crpix, distortion) = extract_crpix(fit.model);
 
     debug!(
         "calibrate_camera (single, {:?}): crpix=[{:.2}, {:.2}], RMSE {:.3} -> {:.3} px, {}/{} inliers",
         config.model,
-        crpix[0], crpix[1],
-        fit_result.rmse_before_px,
-        fit_result.rmse_after_px,
-        fit_result.n_inliers,
-        fit_result.n_inliers + fit_result.n_outliers,
+        crpix[0],
+        crpix[1],
+        fit.rmse_before_px,
+        fit.rmse_after_px,
+        n_inliers,
+        points.len(),
     );
 
     Ok(CalibrateResult {
-        camera_model: cam,
-        rmse_before_px: fit_result.rmse_before_px,
-        rmse_after_px: fit_result.rmse_after_px,
-        n_inliers: fit_result.n_inliers,
-        n_outliers: fit_result.n_outliers,
-        iterations: fit_result.iterations,
+        camera_model: CameraModel {
+            focal_length_px,
+            image_width,
+            image_height,
+            crpix,
+            parity_flip,
+            distortion,
+        },
+        rmse_before_px: fit.rmse_before_px,
+        rmse_after_px: fit.rmse_after_px,
+        n_inliers,
+        n_outliers: points.len() - n_inliers,
+        iterations: fit.iterations,
     })
+}
+
+/// Newton inversion can fail on finite observations. Keep original centroid
+/// indices for re-association, but seed the fit only with usable positions.
+fn refinement_matches(
+    centroids_px: &[(f64, f64)],
+    pairs: impl Iterator<Item = (usize, usize)>,
+) -> Vec<(usize, usize)> {
+    pairs
+        .filter(|&(ci, _)| {
+            let (x, y) = centroids_px[ci];
+            x.is_finite() && y.is_finite()
+        })
+        .collect()
 }
 
 /// Multi-image calibration: alternating per-image attitude refinement + global fit.
 ///
-/// Dispatches on `config.model` for the global-fit step (Phase 3).
+/// Dispatches on `config.model` for the global-fit step (Phase 2).
 fn multi_image_calibrate(
     solve_results: &[&SolveResult],
     centroids: &[&[Centroid]],
@@ -319,7 +387,13 @@ fn multi_image_calibrate(
         .flatten()
         .filter(|sol| sol.parity_flip)
         .count();
-    let parity_flip = 2 * n_flipped > n_valid;
+    let n_unflipped = n_valid - n_flipped;
+    if n_flipped == n_unflipped {
+        return Err(crate::Error::InvalidInput(
+            "calibrate_camera: successful solves are evenly split on parity".into(),
+        ));
+    }
+    let parity_flip = n_flipped > n_unflipped;
 
     let mut fovs: Vec<f32> = solve_results
         .iter()
@@ -329,13 +403,7 @@ fn multi_image_calibrate(
         .map(|sol| sol.fov_rad)
         .collect();
     fovs.sort_by(f32::total_cmp);
-    // With n_valid >= 2 the majority-parity set is non-empty, but guard the
-    // index anyway rather than panic on a pathological all-disagree input.
-    if fovs.is_empty() {
-        return Err(crate::Error::InvalidInput(
-            "calibrate_camera: no solves agree on parity".into(),
-        ));
-    }
+    // A strict majority guarantees at least one FOV.
     let median_fov = fovs[fovs.len() / 2];
     // True pinhole pixel scale (1/f) from median angular FOV. The median
     // solve FOV is a whole-field average biased by distortion, so this is
@@ -362,7 +430,7 @@ fn multi_image_calibrate(
     // term (γ product). Applied to both the global and per-image scales so
     // every phase of the alternation agrees on the corrected frame.
     let mut scale_correction = 1.0_f64;
-    let mut last_rmse = f64::MAX;
+    let mut last_rmse = None;
     let mut last_rmse_before = 0.0_f64;
 
     let fit_config = DistortionFitConfig::from(config);
@@ -377,6 +445,9 @@ fn multi_image_calibrate(
         centroids: &'a [Centroid],
         rotation: Matrix3<f32>,
         fov_rad: f32,
+        /// Catalog vectors as the solve saw them (aberration-corrected for
+        /// the velocity recorded on the solution, if any).
+        stars: StarVectors<'a>,
     }
 
     let mut image_data: Vec<ImageData> = Vec::new();
@@ -398,6 +469,10 @@ fn multi_image_calibrate(
             centroids: centroids[idx],
             rotation: sol.qicrs2cam.to_rotation_matrix(),
             fov_rad: sol.fov_rad,
+            stars: StarVectors::with_observer_velocity(
+                &database.star_vectors,
+                sol.observer_velocity_km_s,
+            ),
         });
     }
 
@@ -408,16 +483,10 @@ fn multi_image_calibrate(
     // ── Outer alternation loop ──
     for outer in 0..3 {
         // ── Phase 1: Per-image attitude refinement ──
-        // For each image, undistort centroids with current model, then refine attitude.
-        struct RefinedImage<'a> {
-            centroids: &'a [Centroid],
-            matches: Vec<(usize, usize)>, // (centroid_idx_in_full_array, catalog_star_idx)
-            crval_ra: f64,
-            crval_dec: f64,
-            cd_matrix: [[f64; 2]; 2],
-        }
-
-        let mut refined_images: Vec<RefinedImage> = Vec::new();
+        // For each image, undistort centroids with the current model, refine
+        // the attitude, and gather the refined matched points.
+        let mut all_points: Vec<MatchedPoint> = Vec::new();
+        let mut n_refined = 0usize;
 
         for img in &image_data {
             let cents = img.centroids;
@@ -438,15 +507,19 @@ fn multi_image_calibrate(
             let centroids_px: Vec<(f64, f64)> = cents
                 .iter()
                 .map(|c| {
+                    // NaN slots cannot match or expand the re-association cone.
+                    if !c.x.is_finite() || !c.y.is_finite() {
+                        return (f64::NAN, f64::NAN);
+                    }
                     let (ux, uy) = current_distortion.undistort(c.x as f64, c.y as f64);
                     (parity_sign * ux, uy)
                 })
                 .collect();
 
-            // Build initial matches from the solution's matched pairs
-            // (centroid indices are into the original centroid array).
-            let initial_matches: Vec<(usize, usize)> =
-                matched_pairs(img.sol, cents.len(), &id_to_idx).collect();
+            let initial_matches = refinement_matches(
+                &centroids_px,
+                matched_pairs(img.sol, cents.len(), &id_to_idx),
+            );
 
             if initial_matches.len() < 4 {
                 continue;
@@ -460,7 +533,7 @@ fn multi_image_calibrate(
                 &img.rotation,
                 &initial_matches,
                 &centroids_px,
-                &database.star_vectors,
+                img.stars,
                 &database.star_catalog,
                 per_image_ps,
                 parity_flip,
@@ -487,59 +560,28 @@ fn multi_image_calibrate(
                 wcs_result.rmse_rad.to_degrees() * 3600.0,
             );
 
-            refined_images.push(RefinedImage {
-                centroids: cents,
-                matches: wcs_result.matches,
-                crval_ra: wcs_result.crval_rad[0],
-                crval_dec: wcs_result.crval_rad[1],
-                cd_matrix: wcs_result.cd_matrix,
-            });
+            // Gather this image's refined matched points. Observed position:
+            // raw centroid (no undistortion applied). Ideal position uses the
+            // refined attitude and the global pixel scale (consistent across
+            // images).
+            project_matches(
+                wcs_refine::rotation_from_theta_crval(
+                    wcs_result.theta_rad,
+                    wcs_result.crval_rad[0],
+                    wcs_result.crval_rad[1],
+                ),
+                wcs_result.matches.iter().copied(),
+                cents,
+                img.stars,
+                parity_sign,
+                global_pixel_scale,
+                &mut all_points,
+            );
+            n_refined += 1;
         }
 
-        if refined_images.is_empty() {
+        if n_refined == 0 {
             debug!("  multi-cal outer {}: no refined images, aborting", outer);
-            break;
-        }
-
-        // ── Phase 2: Gather refined matched points ──
-        let mut all_points: Vec<MatchedPoint> = Vec::new();
-
-        for ref_img in &refined_images {
-            let cents = ref_img.centroids;
-
-            // Derive rotation matrix from refined WCS
-            let (rot, _fov, _parity) = wcs_refine::wcs_to_rotation(
-                &ref_img.cd_matrix,
-                ref_img.crval_ra,
-                ref_img.crval_dec,
-                image_width,
-            );
-
-            for &(cent_idx, cat_idx) in &ref_img.matches {
-                let sv = &database.star_vectors[cat_idx];
-                // Observed position: raw centroid (no undistortion applied).
-                // Ideal position uses the global pixel scale (consistent across images).
-                let x_obs = cents[cent_idx].x as f64;
-                let y_obs = cents[cent_idx].y as f64;
-                if let Some(mp) =
-                    project_to_matched_point(rot, sv, parity_sign, global_pixel_scale, x_obs, y_obs)
-                {
-                    all_points.push(mp);
-                }
-            }
-        }
-
-        let min_points = match config.model {
-            DistortionModelType::Polynomial { order } => num_coeffs(order),
-            DistortionModelType::Radial => MIN_RADIAL_POINTS,
-        };
-        if all_points.len() < min_points {
-            debug!(
-                "  multi-cal outer {}: too few points ({}) for {:?} fit",
-                outer,
-                all_points.len(),
-                config.model,
-            );
             break;
         }
 
@@ -547,89 +589,71 @@ fn multi_image_calibrate(
             "  multi-cal outer {}: {} total matched points from {} images",
             outer,
             all_points.len(),
-            refined_images.len(),
+            n_refined,
         );
 
-        // ── Phase 3: Global model fit ──
+        // ── Phase 2: Global model fit ──
         // Polynomial: fit absorbs optical-center offset into the order-0
         // (constant) terms; current_crpix stays [0, 0] until extract_crpix
         // pulls it out at the end.
         // Radial: nonlinear LS jointly fits (cx, cy, γ, k1, k2, k3, p1, p2);
         // the optical-axis position is carried inside the returned model and
         // γ is folded into the global focal length.
-        let (dist, mask, iters, rmse_after) = match config.model {
-            DistortionModelType::Polynomial { order } => {
-                let fit = fit_polynomial_sigma_clip(&all_points, order, scale, &fit_config);
-                let model = PolynomialDistortion::new(order, scale, fit.a_coeffs, fit.b_coeffs);
-                let dist = Distortion::Polynomial(model);
-                let rmse_after = compute_corrected_rmse(&all_points, &fit.mask, &dist);
-                (dist, fit.mask, fit.iterations, rmse_after)
-            }
-            DistortionModelType::Radial => {
-                let fit = fit_radial_centered_sigma_clip(&all_points, &fit_config);
-                // Residuals under the raw fit (including γ) — identical to
-                // the rescaled model evaluated in the corrected frame.
-                let residuals = intrinsics_residuals(
-                    &all_points,
-                    &[
-                        fit.cx, fit.cy, fit.gamma, fit.k1, fit.k2, fit.k3, fit.p1, fit.p2,
-                    ],
-                );
-                let rmse_after = masked_rms(&residuals, &fit.mask);
-                // Fold the jointly-fit focal-scale factor into the global
-                // anchor focal length (f ← γ·f). The rescaled model is
-                // expressed in that corrected frame, so the next outer
-                // iteration projects ideal points consistently.
-                global_pixel_scale /= fit.gamma;
-                scale_correction *= fit.gamma;
-                debug!(
-                    "  multi-cal outer {}: radial fit gamma={:.6}, cx={:.1}, cy={:.1} folded into focal length",
-                    outer, fit.gamma, fit.cx, fit.cy,
-                );
-                // The fitted optical-axis position lives inside the model
-                // (`RadialDistortion::center`), not in crpix: crpix is the
-                // projection origin and must stay at the image center.
-                (
-                    Distortion::Radial(fit.rescaled_model()),
-                    fit.mask,
-                    fit.iterations,
-                    rmse_after,
-                )
-            }
+        let Some(fit) = fit_pooled(&all_points, config.model, scale, &fit_config) else {
+            debug!(
+                "  multi-cal outer {}: too few points ({}, need {}) or no convergence for {:?} fit",
+                outer,
+                all_points.len(),
+                min_points(config.model),
+                config.model,
+            );
+            break;
         };
+        if let Distortion::Radial(_) = fit.model {
+            // Fold the jointly-fit focal-scale factor into the global anchor
+            // focal length (f ← γ·f). The rescaled model is expressed in that
+            // corrected frame, so the next outer iteration projects ideal
+            // points consistently.
+            global_pixel_scale /= fit.focal_scale;
+            scale_correction *= fit.focal_scale;
+            debug!(
+                "  multi-cal outer {}: radial fit gamma={:.6} folded into focal length",
+                outer, fit.focal_scale,
+            );
+        }
 
-        let n_inliers = mask.iter().filter(|&&m| m).count();
-        let rmse_before = compute_corrected_rmse(&all_points, &mask, &Distortion::None);
-
+        let n_inliers = fit.n_inliers();
+        let rmse_after = fit.rmse_after_px;
         debug!(
             "  multi-cal outer {}: {:?} fit: {}/{} inliers, RMSE {:.3} -> {:.3} px",
             outer,
             config.model,
             n_inliers,
             all_points.len(),
-            rmse_before,
+            fit.rmse_before_px,
             rmse_after,
         );
 
-        total_iterations += iters;
-        final_mask = mask;
+        total_iterations += fit.iterations;
+        final_mask = fit.mask;
         final_n_points = all_points.len();
-        current_distortion = dist;
-        last_rmse_before = rmse_before;
+        current_distortion = fit.model;
+        last_rmse_before = fit.rmse_before_px;
 
         // Check convergence. Two independent criteria: an absolute per-outer
         // RMSE change (`convergence_threshold_px`, user-configurable) and a
         // relative change — the latter stops runs whose RMSE has plateaued at a
         // level well above the absolute floor (e.g. hard multi-sector fits).
         const RMSE_REL_CONVERGENCE: f64 = 0.01; // 1% change between outers
-        let rmse_change = (last_rmse - rmse_after).abs();
-        let rmse_frac_change = if last_rmse > 1e-12 {
-            rmse_change / last_rmse
+        let Some(previous_rmse) = last_rmse.replace(rmse_after) else {
+            continue; // The first successful fit establishes the baseline.
+        };
+        let rmse_change = (previous_rmse - rmse_after).abs();
+        let rmse_frac_change = if previous_rmse > 1e-12 {
+            rmse_change / previous_rmse
         } else {
             0.0
         };
-
-        last_rmse = rmse_after;
 
         if rmse_frac_change < RMSE_REL_CONVERGENCE || rmse_change < config.convergence_threshold_px
         {
@@ -643,17 +667,18 @@ fn multi_image_calibrate(
         }
     }
 
-    // Build final CameraModel.
-    // Polynomial: extract crpix from order-0 terms via extract_crpix.
-    // Radial: crpix stays [0, 0] (the optical-axis position lives inside the
-    //         model) — no extraction needed.
-    // Match every variant explicitly (no `_ =>`) so a future variant carrying
-    // its own optical-center offset is caught by the compiler rather than
-    // silently defaulting crpix to [0, 0].
-    let (crpix, distortion) = match current_distortion {
-        Distortion::Polynomial(_) => extract_crpix(current_distortion),
-        Distortion::None | Distortion::Radial(_) => ([0.0, 0.0], current_distortion),
-    };
+    // Without a successful global fit the initial model is just the identity.
+    let last_rmse = last_rmse.filter(|rmse| rmse.is_finite()).ok_or_else(|| {
+        crate::Error::InvalidInput(
+            "calibrate_camera: no distortion fit completed (too few matched points or no convergence)"
+                .into(),
+        )
+    })?;
+
+    // Build final CameraModel. Polynomial: crpix comes out of the order-0
+    // terms. Radial: crpix stays [0, 0] (the optical-axis position lives
+    // inside the model).
+    let (crpix, distortion) = extract_crpix(current_distortion);
 
     // Tan-consistent with the ideal-point projection above, including any
     // linear scale corrections folded in by radial fits.
@@ -665,15 +690,6 @@ fn multi_image_calibrate(
         parity_flip,
         distortion,
     };
-
-    // `last_rmse` is still its f64::MAX sentinel if no global fit ever
-    // completed (e.g. every outer iteration bailed on too-few pooled points):
-    // the camera model above is the identity anchor, not a real calibration.
-    if !last_rmse.is_finite() {
-        return Err(crate::Error::InvalidInput(
-            "calibrate_camera: no distortion fit completed (too few matched points)".into(),
-        ));
-    }
 
     let n_inliers = final_mask.iter().filter(|&&m| m).count();
 
@@ -695,6 +711,19 @@ fn multi_image_calibrate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refinement_skips_failed_inversions_without_renumbering() {
+        // At x = 100 the radial Jacobian is singular (1 + 3 k1 x² = 0).
+        let model = super::super::RadialDistortion::new(-1.0 / 30000.0, 0.0, 0.0);
+        let pixels = [0.0, 100.0, 20.0, 30.0, 40.0].map(|x| model.undistort(x, 0.0));
+        assert!(pixels[1].0.is_nan());
+        let pairs = [(2, 12), (1, 11), (0, 10), (4, 14), (3, 13)];
+        assert_eq!(
+            refinement_matches(&pixels, pairs.into_iter()),
+            [(2, 12), (0, 10), (4, 14), (3, 13)]
+        );
+    }
 
     #[test]
     fn test_calibrate_config_defaults() {

@@ -11,12 +11,13 @@
 //!
 //! Reference: cedar-solve / tetra3 by Gustav Pettersson (ESA) and Steven Rosenthal.
 
+use crate::prelude::*;
 /// Time `$e`, attributing the elapsed nanoseconds (and one operation) to
 /// `$bucket`. With the `profile` feature off this expands to just `$e`.
 macro_rules! timed {
     ($bucket:expr, $e:expr) => {{
         #[cfg(feature = "profile")]
-        let __t0 = std::time::Instant::now();
+        let __t0 = $crate::solver::clock::Instant::now();
         let __res = $e;
         #[cfg(feature = "profile")]
         $crate::solver::profiling::record($bucket, __t0.elapsed().as_nanos(), 1);
@@ -24,14 +25,20 @@ macro_rules! timed {
     }};
 }
 
+pub(crate) mod clock;
 pub(crate) mod combinations;
 pub(crate) mod database;
 pub(crate) mod matching;
 pub(crate) mod pattern;
+pub(crate) mod pattern_catalog;
+pub(crate) mod pattern_search;
+pub(crate) mod pattern_wire;
+pub(crate) mod preprocess;
 #[cfg(feature = "profile")]
 pub mod profiling;
 pub(crate) mod solve;
 pub(crate) mod track;
+pub(crate) mod verify;
 pub(crate) mod wcs_refine;
 
 use serde::{Deserialize, Serialize};
@@ -44,8 +51,9 @@ use crate::{Quaternion, StarCatalog};
 
 /// A single slot in the pattern hash table.
 ///
-/// Packing star indices, largest-edge angle, and key hash into one struct
-/// means a single cache-line fetch per quadratic-probe step instead of three.
+/// [`PatternCatalog`] stores occupied entries packed (22 bytes, see
+/// `pattern_catalog`) and hands them out by value; this struct is also the
+/// slot type of a dense table ([`PatternCatalog::from_dense`]).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[repr(C)]
 pub struct PatternEntry {
@@ -60,7 +68,7 @@ pub struct PatternEntry {
 }
 
 impl PatternEntry {
-    /// Sentinel value for an empty hash-table slot.
+    /// Sentinel value for an empty slot of a dense table.
     pub const EMPTY: Self = Self {
         star_indices: [0, 0, 0, 0],
         largest_edge: 0.0,
@@ -86,89 +94,7 @@ impl PatternEntry {
     }
 }
 
-// ── Pattern catalog (flat hash table) ───────────────────────────────────────
-
-/// Pattern hash table backed by a single flat `Vec<PatternEntry>`.
-///
-/// Open addressing with quadratic probing; empty slots have
-/// `star_indices == [0, 0, 0, 0]`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PatternCatalog {
-    pub entries: Vec<PatternEntry>,
-}
-
-impl PatternCatalog {
-    /// Allocate a catalog of `capacity` empty entries.
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            entries: vec![PatternEntry::EMPTY; capacity],
-        }
-    }
-
-    /// Total number of slots.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Returns `true` if the catalog has no slots.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Immutable access to slot `idx`. Panics if `idx >= len()`.
-    #[inline]
-    pub fn get(&self, idx: usize) -> &PatternEntry {
-        &self.entries[idx]
-    }
-
-    /// Mutable access to slot `idx`. Panics if `idx >= len()`.
-    #[inline]
-    pub fn get_mut(&mut self, idx: usize) -> &mut PatternEntry {
-        &mut self.entries[idx]
-    }
-}
-
-#[cfg(test)]
-mod pattern_catalog_tests {
-    use super::*;
-
-    #[test]
-    fn small_catalog() {
-        let mut cat = PatternCatalog::with_capacity(100);
-        assert_eq!(cat.len(), 100);
-
-        *cat.get_mut(42) = PatternEntry::new([1, 2, 3, 4], 0.5, 0xabcd);
-        let e = cat.get(42);
-        assert_eq!(e.star_indices, [1, 2, 3, 4]);
-        assert!((e.largest_edge - 0.5).abs() < 1e-6);
-        assert_eq!(e.key_hash, 0xabcd);
-        assert!(cat.get(0).is_empty());
-    }
-
-    #[test]
-    fn empty_catalog() {
-        let cat = PatternCatalog::with_capacity(0);
-        assert_eq!(cat.len(), 0);
-        assert!(cat.is_empty());
-    }
-
-    #[test]
-    fn postcard_roundtrip_small() {
-        let mut cat = PatternCatalog::with_capacity(1024);
-        *cat.get_mut(0) = PatternEntry::new([10, 20, 30, 40], 0.1, 0x1111);
-        *cat.get_mut(1023) = PatternEntry::new([1, 2, 3, 4], 0.9, 0xffff);
-
-        let bytes = postcard::to_allocvec(&cat).expect("serialize");
-        let restored: PatternCatalog = postcard::from_bytes(&bytes).expect("deserialize");
-
-        assert_eq!(restored.len(), 1024);
-        assert_eq!(restored.get(0).star_indices, [10, 20, 30, 40]);
-        assert_eq!(restored.get(1023).key_hash, 0xffff);
-        assert!(restored.get(500).is_empty());
-    }
-}
+pub use pattern_catalog::PatternCatalog;
 
 // ── Status codes (matching tetra3) ──────────────────────────────────────────
 
@@ -179,10 +105,20 @@ mod pattern_catalog_tests {
 pub enum SolveStatus {
     /// All pattern combinations were exhausted without a match.
     NoMatch,
-    /// The solve timeout was reached before a match was found.
+    /// The search budget was exhausted before a match was found — either
+    /// the wall-clock [`SolveConfig::solve_timeout_ms`] or the pattern
+    /// count [`SolveConfig::max_patterns_checked`], whichever tripped first.
     Timeout,
     /// Too few centroids were provided to form a pattern.
     TooFew,
+    /// The [`SolveConfig`] failed validation (degenerate camera model or
+    /// non-finite matching parameters) — nothing was searched. See
+    /// [`SolveConfig::validate`] for the exact rules. Returned immediately,
+    /// so `solve_time_ms` is ~0.
+    ///
+    /// (Appended after the 0.9 variants, so previously serialized statuses
+    /// keep their postcard wire values.)
+    InvalidConfig,
 }
 
 /// A failed plate-solve attempt: why it failed and how long it took.
@@ -197,7 +133,7 @@ pub struct SolveFailure {
 // ── Database properties ─────────────────────────────────────────────────────
 
 /// Metadata describing how a solver database was built.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DatabaseProperties {
     /// Number of quantization bins per edge-ratio dimension.
     /// Computed as round(0.25 / pattern_max_error).
@@ -243,10 +179,9 @@ pub struct SolverDatabase {
     /// Original catalog IDs (e.g. HIP number) for each star.
     pub star_catalog_ids: Vec<i64>,
 
-    /// Pattern hash table (open addressing, quadratic probing).
-    /// Each slot packs the 4 star indices, largest edge angle, and a 16-bit
-    /// key hash prefilter into a single cache-friendly struct. Empty slots
-    /// have `star_indices == [0, 0, 0, 0]`.
+    /// Pattern hash table (open addressing, quadratic probing): per
+    /// occupied slot, the 4 star indices, largest edge angle, and a 16-bit
+    /// key hash prefilter. See [`PatternCatalog`] for the storage layout.
     pub pattern_catalog: PatternCatalog,
 
     /// Database generation parameters.
@@ -344,8 +279,28 @@ impl GenerateDatabaseConfig {
                 "verification_stars_per_fov must be >= 1".into(),
             ));
         }
-        if self.catalog_nside == 0 {
-            return Err(InvalidInput("catalog_nside must be >= 1".into()));
+        // Zero of either generates no patterns at all — a database that
+        // loads fine and can never solve.
+        if self.lattice_field_oversampling == 0 || self.patterns_per_lattice_field == 0 {
+            return Err(InvalidInput(
+                "lattice_field_oversampling and patterns_per_lattice_field must be >= 1".into(),
+            ));
+        }
+        if self.catalog_nside == 0 || self.catalog_nside > crate::starcatalog::MAX_NSIDE {
+            return Err(InvalidInput(format!(
+                "catalog_nside must be in [1, {}], got {}",
+                crate::starcatalog::MAX_NSIDE,
+                self.catalog_nside
+            )));
+        }
+        // The epoch multiplies proper motions (star.ra + μ·Δt); NaN/absurd
+        // years silently produce NaN star positions and a useless database.
+        if let Some(year) = self.epoch_proper_motion_year {
+            if !(year.is_finite() && (1000.0..=3000.0).contains(&year)) {
+                return Err(InvalidInput(format!(
+                    "epoch_proper_motion_year must be a plausible year in [1000, 3000], got {year}"
+                )));
+            }
         }
         Ok(())
     }
@@ -364,8 +319,8 @@ impl GenerateDatabaseConfig {
 /// - **Camera geometry** ([`camera_model`]) and **matching/verification**
 ///   ([`match_radius`], [`match_threshold`], [`solve_timeout_ms`]) apply to
 ///   both modes.
-/// - **Lost-in-space** ([`fov_max_error_rad`], [`match_max_error`]) tune the
-///   pattern search; ignored in tracking.
+/// - **Lost-in-space** ([`fov_max_error_rad`], [`match_max_error`],
+///   [`max_patterns_checked`]) tune the pattern search; ignored in tracking.
 /// - **Tracking** ([`attitude_hint`], [`hint_uncertainty_rad`],
 ///   [`strict_hint`]) are inert unless `attitude_hint` is set.
 /// - **Stellar aberration** ([`observer_velocity_km_s`]) applies to both
@@ -377,6 +332,7 @@ impl GenerateDatabaseConfig {
 /// [`solve_timeout_ms`]: SolveConfig::solve_timeout_ms
 /// [`fov_max_error_rad`]: SolveConfig::fov_max_error_rad
 /// [`match_max_error`]: SolveConfig::match_max_error
+/// [`max_patterns_checked`]: SolveConfig::max_patterns_checked
 /// [`attitude_hint`]: SolveConfig::attitude_hint
 /// [`hint_uncertainty_rad`]: SolveConfig::hint_uncertainty_rad
 /// [`strict_hint`]: SolveConfig::strict_hint
@@ -397,20 +353,26 @@ pub struct SolveConfig {
     // ── Matching & verification (both modes) ──
     /// Maximum match distance as a fraction of the FOV. Default 0.01.
     pub match_radius: f32,
-    /// False-positive probability budget for accepting a solution.
-    /// Default 1e-5.
+    /// Upper limit on the verification score. Default 1e-5.
     ///
-    /// Each candidate attitude's verification yields a binomial p-value (the
-    /// probability that a wrong attitude would coincidentally match as many
-    /// stars); candidate `k` of a lost-in-space search is accepted when
-    /// `p·k < match_threshold` — a sequential Bonferroni correction over the
-    /// candidates actually tested, so the total false-accept probability of a
-    /// full search stays within a small (logarithmic) multiple of this
-    /// budget. Tracking tests a single hinted candidate against the budget
-    /// directly. Raising this (e.g. `1e-3`) accepts weaker evidence — useful
-    /// for very sparse fields (≲7 stars) at increased false-positive risk.
+    /// Close matches in sparse catalog regions carry more weight. Unmatched
+    /// bright detections count against the candidate. The score is the inverse
+    /// penalized likelihood ratio, multiplied by the 1-based candidate index
+    /// in lost-in-space mode. Tracking scores one candidate directly.
+    ///
+    /// The fit and verification reuse detections, so this threshold does
+    /// not guarantee a false-positive rate. Raising it (e.g. to `1e-3`) can
+    /// help sparse fields solve at the cost of more false matches.
     pub match_threshold: f64,
-    /// Timeout in milliseconds. None = no timeout. Default 5000.
+    /// Wall-clock timeout in milliseconds. None = no timeout. Default 5000.
+    ///
+    /// This is the operational bound — the guarantee that an answer (or a
+    /// [`SolveStatus::Timeout`]) arrives inside a frame period regardless of
+    /// why the search is slow. Measured with a monotonic clock on every
+    /// target, including browser wasm (`performance.now()`). On a wasm
+    /// module run without a JS host there is no clock at all; bound the
+    /// search with [`max_patterns_checked`](Self::max_patterns_checked)
+    /// there.
     pub solve_timeout_ms: Option<u64>,
 
     // ── Lost-in-space pattern search (ignored in tracking mode) ──
@@ -428,6 +390,37 @@ pub struct SolveConfig {
     /// tighter match tolerance cannot be honored. *Lost-in-space only* —
     /// tracking does not use the pattern hash.
     pub match_max_error: Option<f32>,
+    /// Maximum number of image 4-star patterns the lost-in-space search will
+    /// test before giving up with [`SolveStatus::Timeout`]. None = unbounded.
+    /// Default [`SolveConfig::DEFAULT_MAX_PATTERNS_CHECKED`].
+    ///
+    /// The search cost is the number of centroid 4-combinations enumerated
+    /// (each one is a hash probe plus, per catalog hit, an SVD and a
+    /// verification pass), summed across every FOV value in the sweep. Where
+    /// [`solve_timeout_ms`](Self::solve_timeout_ms) bounds that work in wall
+    /// time, this bounds it directly: the outcome for a given input and
+    /// config is then the same on every machine and target, which makes
+    /// budget-exhaustion reproducible (and testable with a small value) and
+    /// keeps the search finite where no clock exists. The two compose —
+    /// whichever trips first ends the search. *Lost-in-space only* — tracking
+    /// tests a single hinted candidate and never enumerates patterns.
+    pub max_patterns_checked: Option<u64>,
+    /// Number of brightest pattern-eligible centroids the lost-in-space
+    /// search forms 4-star patterns from. Default
+    /// [`SolveConfig::DEFAULT_PATTERN_CHECKING_STARS`].
+    ///
+    /// After cluster-buster thinning, only the brightest `N` surviving
+    /// centroids are combined into image patterns (all `C(N, 4)` of them,
+    /// brightest-first); fainter centroids still take part in verification.
+    /// This mirrors database generation, which stores patterns among the
+    /// brightest well-separated catalog stars of each field, so the quads
+    /// most likely to be in the table are exactly the bright ones — and it
+    /// bounds a no-match search at `C(N, 4)` patterns per FOV value instead
+    /// of `C(all, 4)`. Raise it for fields where many of the brightest
+    /// detections are not catalog stars (hot pixels, satellites, planets);
+    /// `u32::MAX` restores the unbounded search. Must be at least 4
+    /// (`validate()`). *Lost-in-space only.*
+    pub pattern_checking_stars: u32,
 
     // ── Tracking (ignored unless `attitude_hint` is set) ──
     /// Optional attitude hint for tracking-mode solving.
@@ -488,6 +481,8 @@ impl Default for SolveConfig {
             match_threshold: 1e-5,
             solve_timeout_ms: Some(5000),
             match_max_error: None,
+            max_patterns_checked: Some(Self::DEFAULT_MAX_PATTERNS_CHECKED),
+            pattern_checking_stars: Self::DEFAULT_PATTERN_CHECKING_STARS,
             camera_model: CameraModel {
                 focal_length_px: 1.0,
                 image_width: 0,
@@ -505,6 +500,26 @@ impl Default for SolveConfig {
 }
 
 impl SolveConfig {
+    /// Default [`max_patterns_checked`](Self::max_patterns_checked):
+    /// ten million image patterns.
+    ///
+    /// Sized so that on a native build the 5000 ms default
+    /// [`solve_timeout_ms`](Self::solve_timeout_ms) always trips first: a
+    /// release build enumerates ~1.3 M patterns/s when hash probes miss (the
+    /// fastest case — ~7 s to exhaust this budget) and far fewer when
+    /// candidates reach verification. The budget is a backstop for targets
+    /// with no clock, not the normal exit; lower it on such hosts (browser
+    /// wasm has a clock — see `solver::clock`).
+    ///
+    /// For scale: cluster-buster thinning caps one FOV pass at roughly
+    /// `verification_stars_per_fov` pattern centroids, so a pass over a
+    /// default database is ≲ C(40, 4) ≈ 91 k patterns; the budget matters
+    /// for dense databases and long FOV sweeps.
+    pub const DEFAULT_MAX_PATTERNS_CHECKED: u64 = 10_000_000;
+
+    /// Default [`pattern_checking_stars`](Self::pattern_checking_stars).
+    pub const DEFAULT_PATTERN_CHECKING_STARS: u32 = 24;
+
     /// Create a solve configuration with the given FOV estimate (radians) and
     /// image dimensions, using a simple pinhole camera model (no distortion,
     /// centered optical axis, no parity flip).
@@ -531,6 +546,22 @@ impl SolveConfig {
         self.camera_model.fov_rad() as f32
     }
 
+    fn blind_pixel_scale(&self, fov: f32) -> f64 {
+        // A short quad can give a noisy scale even when its identification
+        // is correct. Keep the distortion model's scale if it agrees with
+        // the quad within the search's vector-reuse tolerance. A plain
+        // FOV seed or a discrepant focal length must not constrain a solve.
+        let measured = pixel_scale_from_fov(self.image_width(), fov as f64);
+        let model = self.camera_model.pixel_scale();
+        if !self.camera_model.distortion.is_none()
+            && (model / measured - 1.0).abs() <= 0.25 * self.match_radius as f64
+        {
+            model
+        } else {
+            measured
+        }
+    }
+
     /// Image width in pixels (from the camera model).
     pub fn image_width(&self) -> u32 {
         self.camera_model.image_width
@@ -541,18 +572,91 @@ impl SolveConfig {
         self.camera_model.image_height
     }
 
-    /// Pixel scale in radians per pixel (horizontal): `1 / focal_length_px`.
+    /// Check that this configuration can produce a meaningful solve.
     ///
-    /// Returns `0.0` when the camera model is the unconfigured
-    /// `Default::default()` placeholder (zero image width). Crate-internal: the
-    /// `0.0`-means-unconfigured sentinel is an implementation detail (Python
-    /// exposes pixel scale via `CameraModel.pixel_scale`).
-    pub(crate) fn pixel_scale(&self) -> f32 {
-        if self.camera_model.image_width > 0 && self.camera_model.focal_length_px > 0.0 {
-            self.camera_model.pixel_scale() as f32
-        } else {
-            0.0
+    /// `solve_from_centroids` runs this first and returns
+    /// [`SolveStatus::InvalidConfig`] on failure (previously such configs
+    /// only logged a warning and burned the full search to a guaranteed
+    /// `NoMatch`). Rules:
+    ///
+    /// - [`camera_model`](Self::camera_model) passes
+    ///   [`CameraModel::validate`] (finite positive focal length, non-zero
+    ///   dimensions, finite CRPIX, consistent distortion) — the
+    ///   `SolveConfig::default()` placeholder model fails this.
+    /// - [`match_radius`](Self::match_radius) and
+    ///   [`match_threshold`](Self::match_threshold) are finite and positive
+    ///   (NaN silently disables all matching / rejects every candidate).
+    /// - [`fov_max_error_rad`](Self::fov_max_error_rad), if set, is finite
+    ///   and non-negative (`0.0` means "no sweep beyond the estimate").
+    /// - [`match_max_error`](Self::match_max_error), if set, is finite and
+    ///   positive.
+    /// - [`max_patterns_checked`](Self::max_patterns_checked), if set, is
+    ///   positive (`Some(0)` would search nothing; use `None` for unbounded).
+    /// - [`pattern_checking_stars`](Self::pattern_checking_stars) is at
+    ///   least 4 (fewer can never form a pattern).
+    /// - [`observer_velocity_km_s`](Self::observer_velocity_km_s), if set,
+    ///   has finite components.
+    /// - [`hint_uncertainty_rad`](Self::hint_uncertainty_rad) is finite and
+    ///   positive — checked only when an
+    ///   [`attitude_hint`](Self::attitude_hint) is set (the field is inert
+    ///   otherwise).
+    pub fn validate(&self) -> crate::Result<()> {
+        use crate::Error::InvalidInput;
+        self.camera_model.validate()?;
+        if !(self.match_radius.is_finite() && self.match_radius > 0.0) {
+            return Err(InvalidInput(format!(
+                "match_radius must be finite and > 0, got {}",
+                self.match_radius
+            )));
         }
+        if !(self.match_threshold.is_finite() && self.match_threshold > 0.0) {
+            return Err(InvalidInput(format!(
+                "match_threshold must be finite and > 0, got {}",
+                self.match_threshold
+            )));
+        }
+        if let Some(e) = self.fov_max_error_rad {
+            if !(e.is_finite() && e >= 0.0) {
+                return Err(InvalidInput(format!(
+                    "fov_max_error_rad must be finite and >= 0, got {e}"
+                )));
+            }
+        }
+        if let Some(e) = self.match_max_error {
+            if !(e.is_finite() && e > 0.0) {
+                return Err(InvalidInput(format!(
+                    "match_max_error must be finite and > 0, got {e}"
+                )));
+            }
+        }
+        if self.max_patterns_checked == Some(0) {
+            return Err(InvalidInput(
+                "max_patterns_checked must be > 0 (None = unbounded)".into(),
+            ));
+        }
+        if (self.pattern_checking_stars as usize) < pattern::PATTERN_SIZE {
+            return Err(InvalidInput(format!(
+                "pattern_checking_stars must be >= {} (a 4-star pattern needs 4 stars), got {}",
+                pattern::PATTERN_SIZE,
+                self.pattern_checking_stars
+            )));
+        }
+        if let Some(v) = self.observer_velocity_km_s {
+            if !v.iter().all(|c| c.is_finite()) {
+                return Err(InvalidInput(format!(
+                    "observer_velocity_km_s components must be finite, got {v:?}"
+                )));
+            }
+        }
+        if self.attitude_hint.is_some()
+            && !(self.hint_uncertainty_rad.is_finite() && self.hint_uncertainty_rad > 0.0)
+        {
+            return Err(InvalidInput(format!(
+                "hint_uncertainty_rad must be finite and > 0, got {}",
+                self.hint_uncertainty_rad
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -579,17 +683,33 @@ pub struct Solution {
     pub p90e_rad: f32,
     /// Maximum angular residual (radians).
     pub max_err_rad: f32,
-    /// False-positive probability of the accepted match (lower is better):
-    /// the verification p-value after the multiple-comparison correction
-    /// that was tested against [`SolveConfig::match_threshold`].
+    /// Verification score tested against [`SolveConfig::match_threshold`].
+    /// Lower is better. Despite the field name, this score has no calibrated
+    /// probability interpretation.
     pub prob: f64,
     /// Wall-clock time spent solving, in milliseconds.
     pub solve_time_ms: f32,
+    /// Covariance of the refined attitude parameters, in rad²:
+    /// `[[σ²_θ, ·, ·], [·, σ²_ξ, ·], [·, ·, σ²_η]]` for `[θ, ξ₀, η₀]` — roll
+    /// about the boresight ([`theta_rad`](Self::theta_rad)) and the
+    /// tangent-plane offsets of the boresight, East and North at CRVAL.
+    /// Estimated from the refinement's normal equations, `σ²·(JᵀJ)⁻¹` with
+    /// `σ² = Σ residual² / (2n − 3)` over the `n` matched stars, so it
+    /// reflects the centroid scatter actually observed. The diagonal is `+∞`
+    /// when the fit is unconstrained (fewer than 2 matches) or degenerate.
+    /// See [`Solution::attitude_sigma_rad`].
+    pub attitude_cov_rad2: [[f64; 3]; 3],
     /// Whether the image x-axis was flipped to achieve a proper rotation.
     ///
     /// When `true`, the rotation matrix assumes negated x-coordinates.
     /// Pixel↔sky conversions must account for this flip.
     pub parity_flip: bool,
+    /// The observer velocity (km/s, ICRS) the solve corrected stellar
+    /// aberration for — [`SolveConfig::observer_velocity_km_s`] as given.
+    /// [`crate::calibrate_camera`] reuses it per image so the differential
+    /// aberration across the frame (~1e-4 of the field, ≈ 0.15 px at the
+    /// corners of a 2048 px sensor) is not fitted as lens distortion.
+    pub observer_velocity_km_s: Option<[f64; 3]>,
     /// Catalog IDs of matched stars.
     pub matched_catalog_ids: Vec<i64>,
     /// Indices into the input centroid slice for each match.
@@ -620,6 +740,14 @@ pub struct Solution {
 }
 
 impl Solution {
+    /// 1σ uncertainties `[σ_θ, σ_ξ, σ_η]` (radians) of the refined attitude:
+    /// the square roots of the diagonal of
+    /// [`attitude_cov_rad2`](Self::attitude_cov_rad2). The boresight's
+    /// pointing uncertainty is `hypot(σ_ξ, σ_η)`.
+    pub fn attitude_sigma_rad(&self) -> [f64; 3] {
+        core::array::from_fn(|i| self.attitude_cov_rad2[i][i].sqrt())
+    }
+
     /// Convert centered pixel coordinates to world coordinates (RA, Dec) in degrees.
     ///
     /// Pixel coordinates use the same convention as solver centroids:
@@ -638,7 +766,7 @@ impl Solution {
         let eta = sin_t * xi_cam + cos_t * eta_cam;
         let (ra, dec) =
             wcs_refine::inverse_tan_project(xi, eta, self.crval_rad[0], self.crval_rad[1]);
-        (ra.to_degrees().rem_euclid(360.0), dec.to_degrees())
+        (rem_euclid(ra.to_degrees(), 360.0), dec.to_degrees())
     }
 
     /// Convert world coordinates (RA, Dec in degrees) to centered pixel coordinates.
@@ -682,6 +810,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn blind_scale_requires_distortion_and_agreement_with_the_quad() {
+        let mut config = SolveConfig::new(0.2, 2048, 2048);
+        config.match_radius = 0.002;
+        let close = 0.20008_f32;
+        let far = 0.202_f32;
+        let measured = |fov: f32| pixel_scale_from_fov(2048, fov as f64);
+        assert_eq!(config.blind_pixel_scale(close), measured(close));
+
+        config.camera_model.distortion =
+            crate::Distortion::Radial(crate::RadialDistortion::new(-1e-9, 0.0, 0.0));
+        assert_eq!(
+            config.blind_pixel_scale(close),
+            config.camera_model.pixel_scale()
+        );
+        assert_eq!(config.blind_pixel_scale(far), measured(far));
+    }
+
+    #[test]
     fn generate_config_validate_accepts_default() {
         assert!(GenerateDatabaseConfig::default().validate().is_ok());
     }
@@ -698,7 +844,52 @@ mod tests {
         bad(|c| c.pattern_max_error = -0.001);
         bad(|c| c.verification_stars_per_fov = 0); // divide by zero
         bad(|c| c.catalog_nside = 0);
+        bad(|c| c.lattice_field_oversampling = 0); // no lattice → no patterns
+        bad(|c| c.patterns_per_lattice_field = 0);
         bad(|c| c.max_fov_deg = 0.0);
         bad(|c| c.min_fov_deg = Some(40.0)); // > max_fov_deg (30)
+    }
+
+    #[test]
+    fn solve_config_validate() {
+        let good = SolveConfig::new(10.0_f32.to_radians(), 1024, 768);
+        assert!(good.validate().is_ok());
+
+        // The unconfigured Default placeholder camera must fail.
+        assert!(SolveConfig::default().validate().is_err());
+
+        let bad = |f: fn(&mut SolveConfig)| {
+            let mut c = SolveConfig::new(10.0_f32.to_radians(), 1024, 768);
+            f(&mut c);
+            assert!(c.validate().is_err());
+        };
+        bad(|c| c.match_radius = f32::NAN); // silently disables all matching
+        bad(|c| c.match_radius = 0.0);
+        bad(|c| c.match_threshold = f64::NAN); // rejects every candidate
+        bad(|c| c.match_threshold = -1e-5);
+        bad(|c| c.fov_max_error_rad = Some(f32::NAN));
+        bad(|c| c.fov_max_error_rad = Some(f32::INFINITY));
+        bad(|c| c.match_max_error = Some(f32::NAN));
+        bad(|c| c.max_patterns_checked = Some(0)); // would search nothing
+        bad(|c| c.pattern_checking_stars = 3); // can never form a pattern
+        bad(|c| c.observer_velocity_km_s = Some([f64::NAN, 0.0, 0.0]));
+        bad(|c| {
+            c.attitude_hint = Some(Quaternion::identity());
+            c.hint_uncertainty_rad = f32::NAN;
+        });
+
+        // hint_uncertainty is inert (and unchecked) without a hint.
+        let mut c = SolveConfig::new(10.0_f32.to_radians(), 1024, 768);
+        c.hint_uncertainty_rad = f32::NAN;
+        assert!(c.validate().is_ok());
+        // Zero fov_max_error means "no sweep" — allowed.
+        c.hint_uncertainty_rad = 1.0;
+        c.fov_max_error_rad = Some(0.0);
+        assert!(c.validate().is_ok());
+        // Pattern budget: any positive value or None (unbounded) is fine.
+        c.max_patterns_checked = Some(1);
+        assert!(c.validate().is_ok());
+        c.max_patterns_checked = None;
+        assert!(c.validate().is_ok());
     }
 }

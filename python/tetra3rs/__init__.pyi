@@ -11,9 +11,29 @@ __version__: str
 __git_hash__: str
 
 import datetime
+from collections.abc import Sequence
 import numpy as np
 import numpy.typing as npt
-from typing import Optional, Union, final, overload
+from typing import Any, Optional, Union, final, overload
+
+# A numpy array of any real numeric dtype; the binding converts it to float64.
+_RealArray = npt.NDArray[Union[np.floating[Any], np.integer[Any]]]
+# A float vector the binding reads as a sequence: list, tuple, or 1-D array.
+_FloatSeq = Union[Sequence[float], _RealArray]
+
+# `list` is invariant, so list-typed inputs spell out the homogeneous lists
+# (list[SolveResult], list[list[Centroid]], ...) next to the mixed one; the
+# binding needs a real list, so Sequence would overpromise. List elements use
+# NDArray[Any] since NDArray[float64] is not a list[NDArray[floating]] item.
+_SolveResults = Union[
+    list["SolveResult"], list["SolveFailure"], list[Union["SolveResult", "SolveFailure"]]
+]
+_Centroids = Union[list["Centroid"], _RealArray]
+_CentroidSets = Union[
+    list[list["Centroid"]],
+    list[npt.NDArray[Any]],
+    list[Union[list["Centroid"], npt.NDArray[Any]]],
+]
 
 @final
 class CameraModel:
@@ -37,7 +57,7 @@ class CameraModel:
         focal_length_px: float,
         image_width: int,
         image_height: int,
-        crpix: Optional[list[float]] = None,
+        crpix: Optional[_FloatSeq] = None,
         parity_flip: bool = False,
         distortion: Optional[Union["RadialDistortion", "PolynomialDistortion"]] = None,
     ) -> "CameraModel":
@@ -261,7 +281,7 @@ class SolveResult:
 
     @property
     def probability(self) -> float:
-        """False-positive probability (lower is better)."""
+        """Verification score (lower is better). This is not a calibrated probability."""
         ...
 
     @property
@@ -320,6 +340,37 @@ class SolveResult:
         ...
 
     @property
+    def observer_velocity_km_s(self) -> Optional[npt.NDArray[np.float64]]:
+        """Observer velocity (km/s, ICRS) the solve corrected stellar aberration
+        for — the ``observer_velocity_km_s`` it was called with — or ``None``.
+        ``SolverDatabase.calibrate_camera`` reuses it per image so differential
+        aberration is not fitted as lens distortion.
+        """
+        ...
+
+    @property
+    def attitude_cov_rad2(self) -> npt.NDArray[np.float64]:
+        """Covariance of the refined attitude parameters ``[theta, xi0, eta0]``
+        as a 3x3 array in rad²: roll about the boresight and the tangent-plane
+        offsets of the boresight (East, North at CRVAL).
+
+        Estimated from the refinement's normal equations and the observed
+        centroid scatter (``sigma² · (JᵀJ)⁻¹`` with
+        ``sigma² = Σ residual² / (2n − 3)``). The diagonal is ``inf`` when the
+        fit is unconstrained (fewer than 2 matched stars).
+        """
+        ...
+
+    @property
+    def attitude_sigma_rad(self) -> npt.NDArray[np.float64]:
+        """1-sigma uncertainties ``[sigma_theta, sigma_xi, sigma_eta]`` of the
+        refined attitude in radians (square roots of the diagonal of
+        ``attitude_cov_rad2``). Boresight pointing uncertainty is
+        ``hypot(sigma_xi, sigma_eta)``.
+        """
+        ...
+
+    @property
     def crval_ra_deg(self) -> float:
         """WCS reference point RA in degrees.
 
@@ -334,20 +385,21 @@ class SolveResult:
 
     @property
     def crpix(self) -> npt.NDArray[np.float64]:
-        """Optical center offset from the geometric image center, in pixels [x, y]."""
+        """Projection offset from the geometric image center, in pixels [x, y]."""
         ...
 
     @overload
     def pixel_to_world(self, x: float, y: float) -> tuple[float, float]: ...
     @overload
     def pixel_to_world(
-        self, x: npt.NDArray[np.float64], y: npt.NDArray[np.float64]
+        self, x: _RealArray, y: _RealArray
     ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
         """Convert centered pixel coordinates to world coordinates (RA, Dec in degrees).
 
         Pixel coordinates use the same convention as solver centroids:
         origin at the image center, +X right, +Y down. Scalars in, scalars out;
-        1D numpy arrays in, 1D numpy arrays out (NaN where undefined).
+        1D numpy arrays (any numeric dtype, e.g. float32) in, 1D float64
+        arrays out (NaN where undefined).
         """
         ...
 
@@ -355,14 +407,14 @@ class SolveResult:
     def world_to_pixel(self, ra_deg: float, dec_deg: float) -> Optional[tuple[float, float]]: ...
     @overload
     def world_to_pixel(
-        self, ra_deg: npt.NDArray[np.float64], dec_deg: npt.NDArray[np.float64]
+        self, ra_deg: _RealArray, dec_deg: _RealArray
     ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
         """Convert world coordinates (RA, Dec in degrees) to centered pixel coordinates.
 
         Returns pixel coordinates in the same convention as solver centroids:
         origin at the image center, +X right, +Y down. Scalars in, scalars out
-        (None if the point is behind the camera); 1D numpy arrays in, arrays out
-        (NaN for points behind the camera).
+        (None if the point is behind the camera); 1D numpy arrays (any numeric
+        dtype) in, 1D float64 arrays out (NaN for points behind the camera).
         """
         ...
 
@@ -395,8 +447,10 @@ class SolveFailure:
         """Why the solve produced no solution.
 
         One of ``'no_match'`` (all pattern combinations exhausted),
-        ``'timeout'`` (``solve_timeout_ms`` reached), or ``'too_few'``
-        (fewer than 4 usable centroids).
+        ``'timeout'`` (``solve_timeout_ms`` reached), ``'too_few'``
+        (too few usable centroids for the selected mode), or ``'invalid_config'``
+        (degenerate camera model or non-finite matching parameters —
+        nothing was searched).
         """
         ...
 
@@ -461,31 +515,61 @@ class ExtractionResult:
 
     @property
     def background_mean(self) -> float:
-        """Estimated background mean."""
+        """Background level (the median block level), in image units."""
         ...
 
     @property
     def background_sigma(self) -> float:
-        """Estimated background standard deviation."""
+        """Background noise sigma per raw pixel (the median block sigma).
+
+        It is measured on the detection image and converted assuming
+        uncorrelated pixel noise, so on resampled or compressed frames it is
+        an equivalent white-noise level rather than the literal pixel scatter.
+        """
         ...
 
     @property
     def threshold(self) -> float:
-        """Detection threshold used."""
+        """Detection threshold at the median block, on the (smoothed) detection
+        image: ``background_mean + sigma_threshold * sigma_detection``.
+        """
         ...
 
     @property
     def num_blobs_raw(self) -> int:
-        """Number of raw blobs before filtering."""
+        """Number of connected regions above threshold, before any filter."""
+        ...
+
+    @property
+    def psf_sigma_estimate(self) -> Optional[float]:
+        """PSF width (Gaussian sigma, pixels) measured from this frame.
+
+        The median over the well-exposed, unsaturated stars. None with fewer
+        than five such stars. Compare with the ``psf_sigma`` you passed; the
+        estimate saturates near twice that value, so if it comes back much
+        larger, raise ``psf_sigma`` and look again.
+        """
         ...
 
 @final
 class Centroid:
-    """A detected star centroid with position, brightness, and shape.
+    """A detected star centroid with position, brightness, position
+    covariance, and shape.
 
     Returned by ``extract_centroids``. Centroids use pixel coordinates
     with the origin at the image center, +X right, +Y down.
     Supports ``pickle`` serialization.
+
+    Attributes:
+        x: X position in pixels (origin at image center, +X right).
+        y: Y position in pixels (origin at image center, +Y down).
+        brightness: Flux above background.
+        cov: 2x2 covariance of the position, [[σx², σxy], [σxy, σy²]] in
+            pixels² — how well the centroid is located. The solver folds it
+            into each star's match tolerance.
+        shape: 2x2 intensity second moments, [[xx, xy], [xy, yy]] in pixels²
+            — how big and how round the star is (about σ_psf² on the
+            diagonal for a round star).
     """
 
     def __reduce__(self) -> tuple: ...
@@ -519,17 +603,27 @@ class Centroid:
 
     @property
     def cov(self) -> Optional[npt.NDArray[np.float64]]:
-        """2x2 intensity-weighted covariance matrix [[sigma_xx, sigma_xy], [sigma_xy, sigma_yy]] in pixels squared.
+        """2x2 covariance of the centroid position, [[σx², σxy], [σxy, σy²]] in pixels².
 
-        The eigenvalues give the squared semi-axes of the intensity profile,
-        and the eigenvectors give the orientation.
+        The position uncertainty from background noise and, with
+        gain_e_per_adu, stellar photon noise. None for centroids not
+        produced by extraction.
+        """
+        ...
+
+    @property
+    def shape(self) -> Optional[npt.NDArray[np.float64]]:
+        """2x2 intensity second moments of the detection, [[xx, xy], [xy, yy]] in pixels².
+
+        Its size and roundness (about σ_psf² on the diagonal for a round
+        star). None for centroids not produced by extraction.
         """
         ...
 
     def with_offset(self, dx: float, dy: float) -> Centroid:
         """Return a new Centroid with position shifted by (dx, dy).
 
-        Preserves brightness and covariance.
+        Preserves brightness, covariance and shape.
         """
         ...
 
@@ -539,7 +633,7 @@ class Centroid:
         """Remove lens distortion from this centroid's position (distorted → ideal).
 
         Returns a new Centroid at the corrected position.
-        Brightness and covariance are preserved.
+        Brightness, covariance and shape are preserved.
         """
         ...
 
@@ -549,7 +643,7 @@ class Centroid:
         """Apply lens distortion to this centroid's position (ideal → distorted).
 
         Returns a new Centroid at the distorted position.
-        Brightness and covariance are preserved.
+        Brightness, covariance and shape are preserved.
         """
         ...
 
@@ -638,7 +732,7 @@ class SolverDatabase:
 
     def solve_from_centroids(
         self,
-        centroids: Union[list[Centroid], npt.NDArray[np.float64]],
+        centroids: _Centroids,
         fov_estimate_deg: Optional[float] = None,
         fov_estimate_rad: Optional[float] = None,
         image_width: Optional[int] = None,
@@ -649,15 +743,17 @@ class SolverDatabase:
         match_radius: float = 0.01,
         match_threshold: float = 1e-5,
         solve_timeout_ms: Optional[int] = 5000,
+        max_patterns_checked: Optional[int] = 10_000_000,
+        pattern_checking_stars: int = 24,
         match_max_error: Optional[float] = None,
         camera_model: Optional[CameraModel] = None,
-        observer_velocity_km_s: Optional[list[float]] = None,
-        attitude_hint: Optional[
-            Union[list[float], npt.NDArray[np.float64]]
-        ] = None,  # [w, x, y, z] quaternion or 3x3 rotation matrix
+        observer_velocity_km_s: Optional[_FloatSeq] = None,
+        attitude_hint: Optional[_FloatSeq] = None,  # [w, x, y, z] quaternion or 3x3 rotation matrix
         hint_uncertainty_deg: Optional[float] = None,
         hint_uncertainty_rad: Optional[float] = None,
         strict_hint: bool = False,
+        *,
+        initial_centroid_limit: Optional[int] = None,
     ) -> Union[SolveResult, SolveFailure]:
         """Solve for camera attitude given star centroids.
 
@@ -668,19 +764,22 @@ class SolverDatabase:
 
         * **Both modes:** ``camera_model`` / ``fov_estimate_*`` / ``image_*``,
           ``match_radius``, ``match_threshold``, ``solve_timeout_ms``,
+          ``max_patterns_checked``,
           ``observer_velocity_km_s``.
-        * **Lost-in-space only:** ``fov_max_error_*``, ``match_max_error``.
+        * **Lost-in-space only:** ``fov_max_error_*``, ``match_max_error``,
+          ``pattern_checking_stars``, ``initial_centroid_limit``.
         * **Tracking only** (ignored unless ``attitude_hint`` is set):
           ``attitude_hint``, ``hint_uncertainty_*``, ``strict_hint``.
 
         Args:
             centroids: Either a list of Centroid objects (from extract_centroids),
-                or an Nx2/Nx3 numpy array of centroid positions in pixels.
+                or an Nx2/Nx3 numpy array (any numeric dtype) of centroid
+                positions in pixels.
                 Columns are (x, y) or (x, y, brightness).
                 Origin is at the image center, +X right, +Y down.
             fov_estimate_deg: Estimated horizontal field of view in degrees.
             fov_estimate_rad: Estimated horizontal field of view in radians.
-                Exactly one of fov_estimate_deg or fov_estimate_rad must be provided.
+                Without camera_model, provide exactly one of fov_estimate_deg or fov_estimate_rad.
                 Used (with the image dimensions) to build a pinhole camera model
                 when camera_model is not given; ignored when it is — the model's
                 focal length then defines the FOV estimate.
@@ -693,12 +792,25 @@ class SolverDatabase:
                 At most one of fov_max_error_deg or fov_max_error_rad can be provided.
                 Lost-in-space only — tracking takes its scale from the hint.
             match_radius: Match distance as fraction of FOV.
-            match_threshold: False-positive probability budget for accepting
-                a solution (candidate p-values are tested against this with a
-                sequential multiple-comparison correction). Raising it (e.g.
-                1e-3) accepts weaker evidence — useful for very sparse fields
-                at increased false-positive risk.
-            solve_timeout_ms: Timeout in milliseconds. None = no timeout.
+            match_threshold: Upper limit on the verification score (default 1e-5).
+                Lost-in-space multiplies the inverse penalized likelihood ratio by
+                the candidate index starting at one. Tracking scores a single candidate.
+                Raising the threshold can help sparse fields solve at the cost of
+                more false matches. It does not guarantee a false-positive rate.
+            solve_timeout_ms: Wall-clock timeout in milliseconds. None = no
+                timeout. Default 5000.
+            max_patterns_checked: Maximum number of image 4-star patterns the
+                lost-in-space search tests (summed over the FOV sweep) before
+                giving up with ``'timeout'``. Bounds the search by work rather
+                than wall time, so the outcome is the same on every machine;
+                composes with ``solve_timeout_ms`` (whichever trips first).
+                None = unbounded. Lost-in-space only.
+            pattern_checking_stars: Number of brightest (well-separated)
+                centroids the lost-in-space search forms 4-star patterns
+                from; fainter centroids still take part in verification.
+                Bounds a no-match search at C(N, 4) patterns per FOV value.
+                Raise it when many of the brightest detections are not
+                catalog stars. Must be >= 4. Lost-in-space only.
             match_max_error: Maximum edge-ratio error. None = use database value.
                 Values below the database's pattern quantization error are clamped up to it.
                 Lost-in-space only — tracking does not use the pattern hash.
@@ -714,12 +826,12 @@ class SolverDatabase:
                 None = no correction (default).
             attitude_hint: Optional attitude hint. Accepts either:
 
-                * a 4-element ``[w, x, y, z]`` quaternion (list or 1D ndarray),
+                * a 4-element ``[w, x, y, z]`` quaternion (list, tuple, or 1D ndarray),
                   Hamilton / scalar-first convention — same as
                   ``SolveResult.quaternion``. This matches
                   ``scipy.spatial.transform.Rotation.as_quat(scalar_first=True)``;
                   it does **not** match scipy's default (scalar-last) ordering.
-                * a 3×3 rotation matrix (2D ndarray) — same as
+                * a 3×3 rotation matrix (2D ndarray, any float dtype) — same as
                   ``SolveResult.rotation_matrix_icrs_to_camera``.
 
                 Either form must rotate a vector from the ICRS frame into the
@@ -729,7 +841,7 @@ class SolverDatabase:
                 runs the same verification + WCS refine path as lost-in-space.
                 Typical use case: video-rate tracking where each frame's solve
                 seeds the next. Succeeds with as few as 3 matched stars
-                (vs. 4 for LIS). On failure, falls back to lost-in-space
+                (LIS needs at least 5 usable centroids). On failure, falls back to lost-in-space
                 unless ``strict_hint=True``.
             hint_uncertainty_deg: Angular uncertainty of the attitude hint,
                 in degrees.
@@ -738,6 +850,11 @@ class SolverDatabase:
                 if neither is set. Used to size the catalog cone search and
                 the initial pixel match radius. Ignored unless ``attitude_hint``
                 is set.
+            initial_centroid_limit: Optional brightest usable centroid count (at
+                least 5) for a first lost-in-space attempt, including verification
+                and refinement. On no match or too few stars, retry with all
+                centroids within the same budgets. Indices refer to the original
+                input. Tracking always uses the full set. Default None.
             strict_hint: If True, do not fall back to lost-in-space if the
                 hinted solve fails. Default False. Ignored unless
                 ``attitude_hint`` is set.
@@ -745,8 +862,8 @@ class SolverDatabase:
         Returns:
             A SolveResult on success, or a (falsy) SolveFailure carrying the
             failure reason (``status``: ``'no_match'`` / ``'timeout'`` /
-            ``'too_few'``) and ``solve_time_ms``. Use ``if result:`` to
-            distinguish the two.
+            ``'too_few'`` / ``'invalid_config'``) and ``solve_time_ms``. Use
+            ``if result:`` to distinguish the two.
         """
         ...
 
@@ -834,14 +951,25 @@ class SolverDatabase:
         """
         ...
 
+    @overload
     def calibrate_camera(
         self,
-        solve_results: Union[SolveResult, list[Union[SolveResult, SolveFailure]]],
-        centroids: Union[
-            list[Centroid],
-            npt.NDArray[np.float64],
-            list[Union[list[Centroid], npt.NDArray[np.float64]]],
-        ],
+        solve_results: SolveResult,
+        centroids: _Centroids,
+        image_width: Optional[int] = None,
+        image_height: Optional[int] = None,
+        image_shape: Optional[tuple[int, int]] = None,
+        model: str = "polynomial",
+        order: int = 4,
+        max_iterations: int = 10,
+        sigma_clip: float = 3.0,
+        convergence_threshold_px: float = 0.01,
+    ) -> CalibrateResult: ...
+    @overload
+    def calibrate_camera(
+        self,
+        solve_results: _SolveResults,
+        centroids: _CentroidSets,
         image_width: Optional[int] = None,
         image_height: Optional[int] = None,
         image_shape: Optional[tuple[int, int]] = None,
@@ -862,16 +990,17 @@ class SolverDatabase:
         - ``"polynomial"`` (default) — SIP-like polynomial of the given
           ``order``. Captures arbitrary 2D distortion including tangential
           and decentering terms; preferred for off-axis CCDs (e.g. TESS).
-        - ``"radial"`` — Brown-Conrady ``(k1, k2, k3)``. Three parameters
-          total — well-conditioned with few matches and the standard model
-          in computer-vision camera calibration. Assumes distortion is
-          symmetric about the optical center.
+        - ``"radial"`` — Brown-Conrady radial and tangential coefficients
+          ``(k1, k2, k3, p1, p2)`` fitted jointly with the optical center and focal scale.
 
         Args:
             solve_results: A SolveResult, or a list that may mix SolveResult
                 and SolveFailure objects — failures are skipped, so solve
                 outputs can be passed straight through without filtering.
-            centroids: Matching centroids (list of Centroid lists, or single list).
+            centroids: The centroids each solve was made from. With a single
+                SolveResult, one centroid set (a list of Centroid or an
+                Nx2/Nx3 array); with a list of solves, a list of such sets of
+                the same length.
             image_width: Image width in pixels.
             image_height: Image height in pixels.
             image_shape: Image shape as (height, width) tuple (numpy convention).
@@ -888,6 +1017,10 @@ class SolverDatabase:
         Returns:
             CalibrateResult with camera_model, rmse_before_px, rmse_after_px,
             n_inliers, n_outliers, and iterations.
+
+        Raises:
+            ValueError: If successful solves tie on parity or no distortion fit
+                completes. Only images with the majority parity contribute.
         """
         ...
 
@@ -1026,10 +1159,10 @@ class PolynomialDistortion:
         cls,
         order: int,
         scale: float,
-        a_coeffs: list[float],
-        b_coeffs: list[float],
-        ap_coeffs: Optional[list[float]] = None,
-        bp_coeffs: Optional[list[float]] = None,
+        a_coeffs: _FloatSeq,
+        b_coeffs: _FloatSeq,
+        ap_coeffs: Optional[_FloatSeq] = None,
+        bp_coeffs: Optional[_FloatSeq] = None,
     ) -> "PolynomialDistortion":
         """Create a polynomial distortion model from forward coefficient arrays.
 
@@ -1090,111 +1223,199 @@ class PolynomialDistortion:
         """Inverse distortion: distorted → ideal."""
         ...
 
+@final
+class CentroidExtractor:
+    """The :func:`extract_centroids` pipeline with its working buffers kept
+    between calls.
+
+    :func:`extract_centroids` allocates its full-image buffers fresh on
+    every call, and the first touch of each page costs more than the
+    allocation. An extractor reuses them, resizing only when the frame size
+    changes, so a frame loop pays that once. Results are bit-identical to
+    :func:`extract_centroids`.
+
+    The buffers are freed with the object. Use one extractor per thread.
+    Pickling keeps no buffers — an unpickled extractor starts empty.
+
+    Example::
+
+        extractor = tetra3rs.CentroidExtractor()
+        for frame in frames:
+            result = extractor.extract(frame, psf_sigma=1.5)
+    """
+
+    def __init__(self) -> None: ...
+    def extract(
+        self,
+        image: npt.NDArray,
+        sigma_threshold: float = 5.0,
+        *,
+        psf_sigma: float = 1.5,
+        bg_block_size: int = 64,
+        max_centroids: Optional[int] = None,
+        saturation_level: Optional[float] = None,
+        border_margin: int = 0,
+        max_pixels: int = 10000,
+        max_elongation: Optional[float] = 3.0,
+        reject_hot_pixels: bool = True,
+        detection_binning: Optional[int] = None,
+        gain_e_per_adu: Optional[float] = None,
+        fit_psf: bool = False,
+        threads: Optional[int] = None,
+    ) -> ExtractionResult:
+        """Extract star centroids from a 2D image array, reusing this
+        extractor's buffers.
+
+        Takes exactly the arguments of :func:`extract_centroids` (including
+        the keyword-only ``threads``), with the same defaults, and returns
+        the same ``ExtractionResult``.
+
+        Args:
+            image: 2D numpy array (height x width) of pixel values.
+                Supported dtypes: float64, float32, uint16, int16, uint8.
+                Stars with non-finite pixels in the measurement core or
+                center-of-mass region are discarded.
+            sigma_threshold: Detection threshold in sigma of the detection
+                image's noise — a star is detected when its matched-filter
+                signal-to-noise ratio exceeds this. Default 5.0.
+            psf_sigma: Expected PSF width, the Gaussian sigma in pixels
+                (FWHM / 2.355). Sets the detection kernel and the measurement
+                window; the one parameter worth matching to the optics. The
+                optimum is broad (within a factor ~1.5 of the true width costs
+                under ~30% in position error) and ``psf_sigma_estimate`` on the
+                result reports the width actually measured. Must be in (0, 10].
+                Default 1.5.
+            bg_block_size: Block size in pixels of the background / noise grid.
+                Roughly 1-3% of the image width. Default 64.
+            max_centroids: Maximum number of centroids to return, brightest
+                first. None = all.
+            saturation_level: Raw pixel value at or above which the sensor is
+                saturated. A region whose brightest peak is saturated is measured
+                by its center of mass and yields one centroid. Blobs far broader
+                than ``psf_sigma`` take that path automatically, so this is a
+                refinement for mildly saturated stars. None = not set.
+            border_margin: Drop centroids within this many pixels of an image
+                edge. Stars whose measurement window does not fit in the frame
+                (closer than about ``3 * psf_sigma`` to an edge) are always
+                dropped. Default 0.
+            max_pixels: Regions larger than this many pixels are dropped whole
+                (satellite trails, horizon glow). Default 10000.
+            max_elongation: Maximum elongation (major/minor axis ratio) —
+                rejects streaks, unresolved blends, and saturated stars whose
+                charge has bled far along a column. On a CCD that blooms, raise
+                it (5-6) if the solver lacks bright stars. None = disabled.
+                Default 3.0.
+            reject_hot_pixels: Reject detections much narrower than the PSF (hot
+                pixels, cosmic-ray hits), and measure a pixel that stands far above
+                its four neighbours inside a star's window as their mean, so a hot
+                pixel on or beside a star neither shifts nor hides it. Turn off for
+                severely undersampled data (PSF FWHM below ~1.2 px). Default True.
+            gain_e_per_adu: Positive electrons per count for source shot noise.
+            fit_psf: Refine clean positions and fluxes with a pixel-integrated
+                Gaussian of fixed width psf_sigma. Defaults to False.
+            detection_binning: 1 detects at full resolution, 2 on the frame
+                binned 2x2 (about twice as fast overall; costs roughly a tenth of
+                the detection signal-to-noise for a PSF sigma >= 1.25 px and
+                nothing in accuracy — positions are always measured on unbinned
+                pixels). None picks 2 when ``psf_sigma >= 1.25`` and 1 otherwise.
+                Default None.
+            threads: Worker threads for this call. None (default) uses every
+                available core — or ``RAYON_NUM_THREADS`` if set — except for
+                frames under ~512×512, which run on one thread because waking
+                the workers costs more than it saves. An integer uses exactly
+                that many; 1 is single-threaded. The result is the same for
+                every setting. Safe to use in forked child processes.
+
+        Returns:
+            ExtractionResult with centroids and image statistics.
+        """
+        ...
+
 def extract_centroids(
     image: npt.NDArray,
     sigma_threshold: float = 5.0,
-    min_pixels: int = 3,
-    max_pixels: int = 10000,
+    *,
+    psf_sigma: float = 1.5,
+    bg_block_size: int = 64,
     max_centroids: Optional[int] = None,
-    local_bg_block_size: Optional[int] = 64,
-    max_elongation: Optional[float] = 3.0,
-    matched_filter_sigma: Optional[float] = 1.5,
-    max_sharpness: Optional[float] = 0.9,
     saturation_level: Optional[float] = None,
-    deblend: str = "off",
     border_margin: int = 0,
+    max_pixels: int = 10000,
+    max_elongation: Optional[float] = 3.0,
+    reject_hot_pixels: bool = True,
+    detection_binning: Optional[int] = None,
+    gain_e_per_adu: Optional[float] = None,
+    fit_psf: bool = False,
+    threads: Optional[int] = None,
 ) -> ExtractionResult:
     """Extract star centroids from a 2D image array.
 
-    Args:
-        image: 2D numpy array (height x width) of pixel values.
-            Supported dtypes: float64, float32, uint16, int16, uint8.
-        sigma_threshold: Detection threshold in sigma above background.
-        min_pixels: Minimum blob size in pixels.
-        max_pixels: Maximum blob size in pixels.
-        max_centroids: Maximum number of centroids to return. None = all.
-        local_bg_block_size: Block size for local background estimation.
-            None = global background only.
-        max_elongation: Maximum blob elongation ratio. None = disabled.
-        matched_filter_sigma: Apply a Gaussian matched filter of this sigma
-            (in pixels) before thresholding (~2x point-source SNR for a
-            sigma~1.5 px PSF). Used only to form the detection mask, so
-            photometry is unaffected, and the threshold is automatically
-            scaled for the filtered noise level — no retuning needed.
-            None = disabled. Default 1.5.
-        max_sharpness: Reject blobs whose peak sharpness
-            ``(peak - mean(8 neighbors)) / peak`` exceeds this — values near
-            1 are hot pixels / cosmic rays, not stars. A critically sampled
-            PSF scores ~0.5; strongly undersampled optics up to ~0.85.
-            Set to None for severely undersampled data (PSF FWHM below
-            ~1.5 px), where real stars are indistinguishable from hot
-            pixels. Default 0.9.
-        saturation_level: Pixel value at or above which the sensor is
-            saturated; such blobs skip sub-pixel peak refinement (a flat top
-            has no meaningful maximum) and keep the center-of-mass position.
-            None = disabled.
-        deblend: Policy for blobs with more than one distinct intensity
-            peak (blended pairs centroid to a wrong midpoint position).
-            "off" keeps them merged; "reject" drops them — the safe choice
-            for plate solving. Saturated blobs are exempt.
-        border_margin: Drop blobs whose bounding box comes within this many
-            pixels of an image edge (truncated PSFs bias the center-of-mass
-            inward).
-
-    Returns:
-        ExtractionResult with centroids and image statistics.
-    """
-    ...
-
-def extract_centroids_fast(
-    image: npt.NDArray,
-    sigma_threshold: float = 5.0,
-    bg_grid: int = 64,
-    min_pixels: int = 2,
-    max_centroids: Optional[int] = None,
-    max_sharpness: Optional[float] = 0.9,
-    saturation_level: Optional[float] = None,
-    max_pixels: int = 10000,
-    max_elongation: Optional[float] = None,
-    border_margin: int = 0,
-) -> ExtractionResult:
-    """Fast single-pass centroid extraction — the "adequate star tracker" path.
-
-    Reads each pixel once (coarse-grid background + run-length connected-
-    component moments), so it is several times faster than
-    :func:`extract_centroids` — at the cost of faint-star sensitivity and
-    sub-pixel accuracy (~0.1 px on bright stars). Use :func:`extract_centroids`
-    for calibration or faint-star work. Returns the same ``ExtractionResult``,
-    so it is a drop-in for ``solve_from_centroids``.
+    Detects on a smoothed copy of the frame and measures on the raw pixels:
+    the frame is (optionally) binned 2x2 and convolved with a small Gaussian
+    (a matched filter for a PSF of width ``psf_sigma``); the background level
+    and a per-block noise sigma are measured on that detection image; pixels
+    above ``level + sigma_threshold * sigma`` are grouped into regions; every
+    local maximum inside a region is a candidate star; and each candidate
+    gets an iterative Gaussian-windowed centroid on the raw pixels, giving
+    position, flux (``brightness``), position covariance (``cov``) and shape
+    (``shape``). Saturated and very broad blobs fall back to the region's
+    center of mass.
 
     Args:
         image: 2D numpy array (height x width) of pixel values.
             Supported dtypes: float64, float32, uint16, int16, uint8.
-        sigma_threshold: Detection threshold in noise sigmas above the local
-            background.
-        bg_grid: Coarse background-grid block size in pixels (tracks gradients
-            such as vignetting / Milky Way).
-        min_pixels: Minimum pixels in a region; rejects hot pixels.
-        max_centroids: Maximum number of centroids to return, brightest first.
-            None = all.
-        max_sharpness: Reject regions whose peak sharpness
-            ``(peak - mean(8 neighbors)) / peak`` exceeds this — values near
-            1 are hot pixels / cosmic rays, not stars. Set to None for
-            severely undersampled data (PSF FWHM below ~1.5 px).
-            Default 0.9.
-        saturation_level: Pixel value at or above which the sensor is
-            saturated; such regions skip sub-pixel peak refinement and keep
-            the center-of-mass position. None = disabled.
-        max_pixels: Maximum region size in pixels — without it a satellite
-            trail or horizon glow becomes the *brightest* centroid handed to
-            the solver.
-        max_elongation: Maximum elongation ratio (major/minor axis) from
-            intensity-weighted second moments — rejects streaks too small
-            for max_pixels. Off by default (noisy for few-pixel regions);
-            enable (3.0-5.0) with min_pixels raised to ~5+. None = disabled.
-        border_margin: Drop regions whose bounding box comes within this
-            many pixels of an image edge (truncated PSFs bias the
-            center-of-mass inward).
+            Stars with non-finite pixels in the measurement core or
+            center-of-mass region are discarded.
+        sigma_threshold: Detection threshold in sigma of the detection
+            image's noise — a star is detected when its matched-filter
+            signal-to-noise ratio exceeds this. Default 5.0.
+        psf_sigma: Expected PSF width, the Gaussian sigma in pixels
+            (FWHM / 2.355). Sets the detection kernel and the measurement
+            window; the one parameter worth matching to the optics. The
+            optimum is broad (within a factor ~1.5 of the true width costs
+            under ~30% in position error) and ``psf_sigma_estimate`` on the
+            result reports the width actually measured. Must be in (0, 10].
+            Default 1.5.
+        bg_block_size: Block size in pixels of the background / noise grid.
+            Roughly 1-3% of the image width. Default 64.
+        max_centroids: Maximum number of centroids to return, brightest
+            first. None = all.
+        saturation_level: Raw pixel value at or above which the sensor is
+            saturated. A region whose brightest peak is saturated is measured
+            by its center of mass and yields one centroid. Blobs far broader
+            than ``psf_sigma`` take that path automatically, so this is a
+            refinement for mildly saturated stars. None = not set.
+        border_margin: Drop centroids within this many pixels of an image
+            edge. Stars whose measurement window does not fit in the frame
+            (closer than about ``3 * psf_sigma`` to an edge) are always
+            dropped. Default 0.
+        max_pixels: Regions larger than this many pixels are dropped whole
+            (satellite trails, horizon glow). Default 10000.
+        max_elongation: Maximum elongation (major/minor axis ratio) —
+            rejects streaks, unresolved blends, and saturated stars whose
+            charge has bled far along a column. On a CCD that blooms, raise
+            it (5-6) if the solver lacks bright stars. None = disabled.
+            Default 3.0.
+        reject_hot_pixels: Reject detections much narrower than the PSF (hot
+            pixels, cosmic-ray hits), and measure a pixel that stands far above
+            its four neighbours inside a star's window as their mean, so a hot
+            pixel on or beside a star neither shifts nor hides it. Turn off for
+            severely undersampled data (PSF FWHM below ~1.2 px). Default True.
+        gain_e_per_adu: Positive electrons per count for source shot noise.
+        fit_psf: Refine clean positions and fluxes with a pixel-integrated
+            Gaussian of fixed width psf_sigma. Defaults to False.
+        detection_binning: 1 detects at full resolution, 2 on the frame
+            binned 2x2 (about twice as fast overall; costs roughly a tenth of
+            the detection signal-to-noise for a PSF sigma >= 1.25 px and
+            nothing in accuracy — positions are always measured on unbinned
+            pixels). None picks 2 when ``psf_sigma >= 1.25`` and 1 otherwise.
+            Default None.
+        threads: Worker threads for this call. None (default) uses every
+            available core — or ``RAYON_NUM_THREADS`` if set — except for
+            frames under ~512×512, which run on one thread because waking
+            the workers costs more than it saves. An integer uses exactly
+            that many; 1 is single-threaded. The result is the same for
+            every setting. Safe to use in forked child processes.
 
     Returns:
         ExtractionResult with centroids and image statistics.
@@ -1221,5 +1442,17 @@ def earth_barycentric_velocity(dt: datetime.datetime) -> list[float]:
         from datetime import datetime
         v = tetra3rs.earth_barycentric_velocity(datetime(2025, 7, 10))
         result = db.solve_from_centroids(centroids, ..., observer_velocity_km_s=v)
+    """
+    ...
+
+def reset_log_cache() -> None:
+    """Re-read Python logging levels for tetra3rs log records.
+
+    tetra3rs forwards its Rust log records to Python's ``logging`` (logger
+    names follow the Rust module path, e.g. ``tetra3.solver.solve``). Each
+    logger's effective level is cached on first use so that disabled messages
+    cost nothing inside the solver; call this after changing a level (e.g.
+    ``logging.getLogger("tetra3").setLevel(logging.DEBUG)``) so the change
+    takes effect.
     """
     ...

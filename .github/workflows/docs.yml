@@ -18,13 +18,13 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo registry and build
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -35,16 +35,16 @@ jobs:
             ${{ runner.os }}-cargo-docs-
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
 
       - name: Cache test data
         id: cache-test-data
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: data
-          key: test-data-v6
+          key: test-data-v7
 
       - name: Download test data
         if: steps.cache-test-data.outputs.cache-hit != 'true'

@@ -1,4 +1,5 @@
-use numpy::PyReadonlyArray2;
+use numpy::ndarray::{Dimension, Ix2};
+use numpy::PyReadonlyArray;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use serde::de::DeserializeOwned;
@@ -12,7 +13,9 @@ use crate::solve_result::{PySolveFailure, PySolveResult};
 
 /// Parse solve_results and centroids from Python objects.
 ///
-/// Accepts either a single SolveResult + centroids, or lists of each.
+/// Accepts either a single SolveResult + one centroid set, or a list of
+/// solves + a list of centroid sets of the same length (a one-element list
+/// is still the list form).
 pub(crate) fn parse_solve_results_and_centroids(
     solve_results: &Bound<'_, pyo3::PyAny>,
     centroids: &Bound<'_, pyo3::PyAny>,
@@ -21,9 +24,13 @@ pub(crate) fn parse_solve_results_and_centroids(
     // SolveResult and SolveFailure items — the Rust calibrate API accepts
     // failures and skips them, so a caller can pass its solve outputs
     // straight through without filtering.
-    let sr_vec: Vec<SolveResult> = if let Ok(single) = solve_results.extract::<PySolveResult>() {
-        vec![Ok(single.inner)]
-    } else if let Ok(list) = solve_results.cast::<pyo3::types::PyList>() {
+    if let Ok(single) = solve_results.extract::<PySolveResult>() {
+        return Ok((
+            vec![Ok(single.inner)],
+            vec![parse_centroids_single(centroids)?],
+        ));
+    }
+    let sr_vec: Vec<SolveResult> = if let Ok(list) = solve_results.cast::<pyo3::types::PyList>() {
         list.iter()
             .map(|item| {
                 if let Ok(sr) = item.extract::<PySolveResult>() {
@@ -43,10 +50,10 @@ pub(crate) fn parse_solve_results_and_centroids(
         ));
     };
 
-    // Parse centroids: if a single solve result, wrap in a list
-    let cent_vec: Vec<Vec<Centroid>> = if sr_vec.len() == 1 {
-        vec![parse_centroids_single(centroids)?]
-    } else if let Ok(list) = centroids.cast::<pyo3::types::PyList>() {
+    // List form: centroids must be a list of the same length (the single
+    // form returned above — keying on `len() == 1` here used to reject a
+    // one-element list of solves paired with a one-element list of centroids).
+    let cent_vec: Vec<Vec<Centroid>> = if let Ok(list) = centroids.cast::<pyo3::types::PyList>() {
         if list.len() != sr_vec.len() {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "centroids list has {} elements but solve_results has {}",
@@ -79,24 +86,13 @@ pub(crate) fn parse_centroids_single(
             })
             .collect();
     }
-    // numpy array path. Accept any numeric 2-D dtype (float32, ints, big-endian
-    // FITS data, …). Extract a native-float64 array zero-copy when the caller
-    // already passed one (the documented common case); only fall back to an
-    // `astype("float64")` copy for other dtypes.
+    // numpy array path: any numeric 2-D dtype.
     if centroids.hasattr("dtype").unwrap_or(false) {
-        // `converted` outlives the borrow so `arr` can reference it in the
-        // non-f64 fallback branch.
-        let converted;
-        let arr = if let Ok(arr) = centroids.extract::<PyReadonlyArray2<f64>>() {
-            arr
-        } else {
-            converted = centroids.call_method1("astype", ("float64",))?;
-            converted.extract::<PyReadonlyArray2<f64>>().map_err(|_| {
-                pyo3::exceptions::PyTypeError::new_err(
-                    "centroids array must be a 2-D numeric numpy array (Nx2 or Nx3)",
-                )
-            })?
-        };
+        let arr = extract_f64_array::<Ix2>(centroids)?.ok_or_else(|| {
+            pyo3::exceptions::PyTypeError::new_err(
+                "centroids array must be a 2-D numeric numpy array (Nx2 or Nx3)",
+            )
+        })?;
         let a = arr.as_array();
         let ncols = a.shape()[1];
         if ncols < 2 {
@@ -114,12 +110,29 @@ pub(crate) fn parse_centroids_single(
                     None
                 },
                 cov: None,
+                shape: None,
             })
             .collect());
     }
     Err(pyo3::exceptions::PyTypeError::new_err(
         "centroids must be a list of Centroid objects or an Nx2/Nx3 numpy array",
     ))
+}
+
+/// View `obj` as a native-float64 numpy array of rank `D`: zero-copy when it
+/// already is one (the common case), otherwise an `astype("float64")` copy of
+/// any other numeric dtype (float32, ints, big-endian FITS data, …).
+/// `Ok(None)` when `obj` is not an ndarray, or is one of another rank.
+pub(crate) fn extract_f64_array<'py, D: Dimension>(
+    obj: &Bound<'py, PyAny>,
+) -> PyResult<Option<PyReadonlyArray<'py, f64, D>>> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArray<'py, f64, D>>() {
+        return Ok(Some(arr));
+    }
+    if !obj.hasattr("dtype").unwrap_or(false) {
+        return Ok(None);
+    }
+    Ok(obj.call_method1("astype", ("float64",))?.extract().ok())
 }
 
 /// Map a `tetra3::Error` to the most appropriate Python exception type, so
@@ -132,6 +145,9 @@ pub(crate) fn map_tetra3_err(e: tetra3::Error) -> PyErr {
         tetra3::Error::InvalidCatalog(m) => PyValueError::new_err(format!("invalid catalog: {m}")),
         tetra3::Error::Io(e) => PyIOError::new_err(e.to_string()),
         tetra3::Error::Postcard(e) => PyRuntimeError::new_err(format!("postcard error: {e}")),
+        // `tetra3::Error` is non-exhaustive, so this arm is required. When a
+        // variant is added upstream, give it its own arm above.
+        other => PyRuntimeError::new_err(other.to_string()),
     }
 }
 
@@ -166,24 +182,32 @@ pub(crate) fn from_postcard_bytes<T: DeserializeOwned>(data: &[u8]) -> PyResult<
 
 /// Resolve image dimensions from either `image_shape=(height, width)` (numpy
 /// convention) or separate `image_width`/`image_height`. Exactly one form must
-/// be supplied. Returns `(width, height)`.
+/// be supplied and both dimensions must be non-zero. Returns `(width, height)`.
 pub(crate) fn resolve_image_dims(
     image_shape: Option<(u32, u32)>,
     image_width: Option<u32>,
     image_height: Option<u32>,
 ) -> PyResult<(u32, u32)> {
-    match (image_shape, image_width, image_height) {
-        (Some((h, w)), None, None) => Ok((w, h)),
-        (None, Some(w), Some(h)) => Ok((w, h)),
-        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => Err(
-            pyo3::exceptions::PyValueError::new_err(
+    let (w, h) = match (image_shape, image_width, image_height) {
+        (Some((h, w)), None, None) => (w, h),
+        (None, Some(w), Some(h)) => (w, h),
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
                 "Specify either image_shape or image_width/image_height, not both",
-            ),
-        ),
-        _ => Err(pyo3::exceptions::PyValueError::new_err(
-            "Must specify image dimensions via image_shape=(height, width) or image_width + image_height",
-        )),
+            ))
+        }
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "Must specify image dimensions via image_shape=(height, width) or image_width + image_height",
+            ))
+        }
+    };
+    if w == 0 || h == 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "image dimensions must be non-zero, got {w}x{h}"
+        )));
     }
+    Ok((w, h))
 }
 
 /// Resolve an angle given as **exactly one** of a `*_deg` or `*_rad` option,

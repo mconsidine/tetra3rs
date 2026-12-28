@@ -12,7 +12,8 @@
 //!
 //! This keeps search time close to local star density instead of full-catalog size.
 
-use std::f32::consts::{PI, TAU};
+use crate::prelude::*;
+use core::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use numeris::Vector3;
 use serde::{Deserialize, Serialize};
@@ -32,16 +33,32 @@ pub struct StarCatalog {
     star_indices: Vec<u32>,
 }
 
+/// Largest `nside` accepted by [`StarCatalog::new`] (and enforced by
+/// [`StarCatalog::validate`]). The index allocates `12 * nside²` cells, so an
+/// unbounded value is a memory-exhaustion vector (`nside = 10_000` ≈ 29 GB of
+/// bin headers) and overflows the `u32` cell arithmetic near `nside ≈ 19_000`.
+/// 1024 (12.6M cells) is far beyond any practical star-density need — the
+/// default is 16.
+pub const MAX_NSIDE: u32 = 1024;
+
 impl StarCatalog {
     /// Build a catalog and spatial index from owned stars.
     ///
-    /// `nside` controls resolution and must be greater than zero.
-    /// The number of sky cells is `12 * nside^2`.
+    /// `nside` controls resolution. The number of sky cells is `12 * nside^2`.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `1 <= nside <= MAX_NSIDE`. Config-driven callers
+    /// ([`crate::GenerateDatabaseConfig`]) reject out-of-range values with an
+    /// error before reaching this constructor.
     pub fn new(nside: u32, stars: Vec<Star>) -> Self {
-        assert!(nside > 0, "nside must be > 0");
+        assert!(
+            nside > 0 && nside <= MAX_NSIDE,
+            "nside must be in [1, {MAX_NSIDE}], got {nside}"
+        );
         let n_lat = 3 * nside;
         let n_lon = 4 * nside;
-        let n_cells = (n_lat * n_lon) as usize;
+        let n_cells = (n_lat as usize) * (n_lon as usize);
 
         let mut bins: Vec<Vec<u32>> = vec![Vec::new(); n_cells];
         for (star_idx, star) in stars.iter().enumerate() {
@@ -85,6 +102,62 @@ impl StarCatalog {
     /// Return all catalog stars as an immutable slice.
     pub fn stars(&self) -> &[Star] {
         &self.stars
+    }
+
+    /// Check the spatial-index invariants that [`Self::new`] establishes by
+    /// construction but that serde deserialization can bypass (the fields are
+    /// private, yet `#[derive(Deserialize)]` writes them directly).
+    ///
+    /// Every cone query indexes `cell_offsets`, `star_indices`, and `stars`
+    /// with values derived from these fields, so a catalog decoded from a
+    /// corrupt or tampered file must pass this check before use — otherwise
+    /// the first query panics out-of-bounds. Called by
+    /// [`crate::SolverDatabase::load_from_file`].
+    pub fn validate(&self) -> crate::Result<()> {
+        use crate::Error::InvalidInput;
+        if self.nside == 0 || self.nside > MAX_NSIDE {
+            return Err(InvalidInput(format!(
+                "StarCatalog: nside must be in [1, {MAX_NSIDE}], got {}",
+                self.nside
+            )));
+        }
+        if self.n_lat != 3 * self.nside || self.n_lon != 4 * self.nside {
+            return Err(InvalidInput(format!(
+                "StarCatalog: n_lat/n_lon ({}/{}) inconsistent with nside {}",
+                self.n_lat, self.n_lon, self.nside
+            )));
+        }
+        let n_cells = (self.n_lat as usize) * (self.n_lon as usize);
+        if self.cell_offsets.len() != n_cells + 1 {
+            return Err(InvalidInput(format!(
+                "StarCatalog: cell_offsets has {} entries, expected {} (12*nside²+1)",
+                self.cell_offsets.len(),
+                n_cells + 1
+            )));
+        }
+        if self.cell_offsets[0] != 0
+            || self.cell_offsets.windows(2).any(|w| w[0] > w[1])
+            || self.cell_offsets[n_cells] as usize != self.star_indices.len()
+        {
+            return Err(InvalidInput(
+                "StarCatalog: cell_offsets must rise monotonically from 0 to star_indices.len()"
+                    .into(),
+            ));
+        }
+        let n_stars = self.stars.len();
+        if self.star_indices.len() != n_stars {
+            return Err(InvalidInput(format!(
+                "StarCatalog: star_indices has {} entries for {} stars",
+                self.star_indices.len(),
+                n_stars
+            )));
+        }
+        if self.star_indices.iter().any(|&i| i as usize >= n_stars) {
+            return Err(InvalidInput(
+                "StarCatalog: star_indices contains an index past the star table".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Query stars within an angular radius of a pointing direction.
@@ -157,23 +230,47 @@ impl StarCatalog {
         let z_step = 2.0 / self.n_lat as f32;
         let lon_step = TAU / self.n_lon as f32;
 
+        // A cone of radius ≥ 90° reaches past the equator of the sphere it
+        // is centered on; the `z_center ± sin r` band below is only a valid
+        // bound below that, so scan everything.
+        if radius >= FRAC_PI_2 {
+            let mut out: Vec<usize> = Vec::new();
+            for lat_bin in 0..self.n_lat {
+                for lon_bin in 0..self.n_lon {
+                    self.collect_cell_matches(lat_bin, lon_bin, dir, cos_radius, cache, &mut out);
+                }
+            }
+            out.sort_unstable();
+            out.dedup();
+            return out;
+        }
+
         let z_center = dir[2].clamp(-1.0, 1.0);
-        let z_min = (z_center - radius.sin()).max(-1.0);
-        let z_max = (z_center + radius.sin()).min(1.0);
+        let dec_center = z_center.asin();
+        // Exact declination band of the cone, [δc − r, δc + r] clamped to the
+        // poles. (`sin δc ± sin r` is *not* a bound on it once r is large:
+        // for δc = −29°, r = 80° the band reaches sin 51° = 0.78, the sum
+        // only 0.50.)
+        let z_min = (dec_center - radius).max(-FRAC_PI_2).sin();
+        let z_max = (dec_center + radius).min(FRAC_PI_2).sin();
+
+        let mut phi = dir[1].atan2(dir[0]);
+        if phi < 0.0 {
+            phi += TAU;
+        }
 
         let mut out = Vec::new();
         for lat_bin in Self::z_bin_range(self.n_lat, z_min, z_max) {
-            let zc = -1.0 + (lat_bin as f32 + 0.5) * z_step;
-            let dec_center = zc.clamp(-1.0, 1.0).asin();
-            let cos_dec = dec_center.cos().abs().max(1e-6);
-
-            let mut lon_half_span = (radius / cos_dec).min(PI);
-            lon_half_span += lon_step;
-
-            let mut phi = dir[1].atan2(dir[0]);
-            if phi < 0.0 {
-                phi += TAU;
-            }
+            // Exact RA half-width of the cone over this bin's declination
+            // range (plus one RA bin of quantization slack). This must be the
+            // true maximum, not a small-angle estimate: a cone that wraps a
+            // pole is π wide at every declination between the pole and its
+            // far edge, including bins that do not touch the pole.
+            let dec_lo = (-1.0 + lat_bin as f32 * z_step).clamp(-1.0, 1.0).asin();
+            let dec_hi = (-1.0 + (lat_bin + 1) as f32 * z_step)
+                .clamp(-1.0, 1.0)
+                .asin();
+            let lon_half_span = cone_ra_half_span(dec_lo, dec_hi, dec_center, radius) + lon_step;
 
             let lon_min = phi - lon_half_span;
             let lon_max = phi + lon_half_span;
@@ -230,7 +327,11 @@ impl StarCatalog {
         let start_bin = Self::phi_to_lon_bin(self.n_lon, start);
         let end_bin = Self::phi_to_lon_bin(self.n_lon, end);
 
-        if start_bin <= end_bin {
+        // The range wraps through 0 exactly when the wrapped start *angle*
+        // lies past the wrapped end angle. Comparing bin indices instead
+        // mis-handled a range just short of a full turn whose two ends fall
+        // in the same bin: start_bin == end_bin looked like a one-bin range.
+        if start <= end {
             for lon_bin in start_bin..=end_bin {
                 f(lon_bin);
             }
@@ -245,7 +346,7 @@ impl StarCatalog {
         }
     }
 
-    fn z_bin_range(n_lat: u32, z_min: f32, z_max: f32) -> std::ops::RangeInclusive<u32> {
+    fn z_bin_range(n_lat: u32, z_min: f32, z_max: f32) -> core::ops::RangeInclusive<u32> {
         let start = Self::z_to_lat_bin(n_lat, z_min);
         let end = Self::z_to_lat_bin(n_lat, z_max);
         start..=end
@@ -281,8 +382,49 @@ impl StarCatalog {
     }
 }
 
+/// Half-width in right ascension of a cone (center declination `dec_c`,
+/// angular radius `r` < 90°) along the parallel at declination `dec`:
+/// the largest |Δα| of any point of the cone at that declination, from
+/// `cos r = sin δc sin δ + cos δc cos δ cos Δα`. `0` when the parallel
+/// misses the cone, `π` when the cone wraps the whole parallel (it contains
+/// the pole on that side).
+fn cone_width_at_dec(dec: f32, dec_c: f32, r: f32) -> f32 {
+    let num = r.cos() - dec_c.sin() * dec.sin();
+    let den = dec_c.cos() * dec.cos();
+    if den <= 1e-12 {
+        // At a pole: inside iff the pole is within `r` of the center.
+        return if num <= 0.0 { PI } else { 0.0 };
+    }
+    let c = num / den;
+    if c >= 1.0 {
+        0.0
+    } else if c <= -1.0 {
+        PI
+    } else {
+        c.acos()
+    }
+}
+
+/// Largest RA half-width of the cone over the declination band
+/// `[dec_lo, dec_hi]`. The width along a parallel is unimodal in
+/// declination, peaking at the cone's tangent declination
+/// `sin δ* = sin δc / cos r` (when that exists), so the band maximum is at
+/// an edge or at `δ*` clamped into the band.
+fn cone_ra_half_span(dec_lo: f32, dec_hi: f32, dec_c: f32, r: f32) -> f32 {
+    let mut span = cone_width_at_dec(dec_lo, dec_c, r).max(cone_width_at_dec(dec_hi, dec_c, r));
+    let cos_r = r.cos();
+    if cos_r > 0.0 {
+        let s = dec_c.sin() / cos_r;
+        if s.abs() <= 1.0 {
+            let dec_star = s.asin().clamp(dec_lo, dec_hi);
+            span = span.max(cone_width_at_dec(dec_star, dec_c, r));
+        }
+    }
+    span.min(PI)
+}
+
 fn wrap_angle(theta_rad: f32) -> f32 {
-    theta_rad.rem_euclid(TAU)
+    rem_euclid(theta_rad, TAU)
 }
 
 /// ICRS unit vector from (RA, Dec) in radians. Also used by [`Star::uvec`].
@@ -352,6 +494,85 @@ mod tests {
         let mut hit_ids: Vec<i64> = hits.iter().map(|s| s.id).collect();
         hit_ids.sort_unstable();
         assert_eq!(hit_ids, expected);
+    }
+
+    /// Field-for-field mirror of `StarCatalog`'s postcard wire layout, used to
+    /// craft catalogs that violate the private-field invariants — exactly what
+    /// a corrupt or tampered database file can produce through serde.
+    #[derive(serde::Serialize)]
+    struct RawCatalog {
+        nside: u32,
+        n_lat: u32,
+        n_lon: u32,
+        stars: Vec<Star>,
+        cell_offsets: Vec<u32>,
+        star_indices: Vec<u32>,
+    }
+
+    #[test]
+    fn validate_accepts_constructed_and_rejects_tampered() {
+        let stars = vec![Star {
+            id: 1,
+            ra_rad: 0.5,
+            dec_rad: 0.2,
+            mag: 3.0,
+        }];
+        let catalog = StarCatalog::new(2, stars.clone());
+        assert!(catalog.validate().is_ok());
+
+        // Round-trip through postcard stays valid.
+        let bytes = postcard::to_allocvec(&catalog).unwrap();
+        let decoded: StarCatalog = postcard::from_bytes(&bytes).unwrap();
+        assert!(decoded.validate().is_ok());
+
+        let decode = |raw: &RawCatalog| -> StarCatalog {
+            postcard::from_bytes(&postcard::to_allocvec(raw).unwrap()).unwrap()
+        };
+
+        // Each of these decodes cleanly but would panic (OOB index or u32
+        // underflow) inside the first cone query without validate().
+        let n_cells = 6 * 8; // nside 2
+        let cases = [
+            RawCatalog {
+                nside: 0, // n_lat-1 underflow in z_to_lat_bin
+                n_lat: 0,
+                n_lon: 0,
+                stars: stars.clone(),
+                cell_offsets: vec![0],
+                star_indices: vec![0],
+            },
+            RawCatalog {
+                nside: 2,
+                n_lat: 6,
+                n_lon: 8,
+                stars: stars.clone(),
+                cell_offsets: vec![0; 3], // too short for 48 cells
+                star_indices: vec![0],
+            },
+            RawCatalog {
+                nside: 2,
+                n_lat: 6,
+                n_lon: 8,
+                stars: stars.clone(),
+                cell_offsets: vec![7; n_cells + 1], // offsets past star_indices
+                star_indices: vec![0],
+            },
+            RawCatalog {
+                nside: 2,
+                n_lat: 6,
+                n_lon: 8,
+                stars: stars.clone(),
+                cell_offsets: {
+                    let mut o = vec![0; n_cells + 1];
+                    o[n_cells] = 1;
+                    o
+                },
+                star_indices: vec![99], // index past the 1-star table
+            },
+        ];
+        for (i, raw) in cases.iter().enumerate() {
+            assert!(decode(raw).validate().is_err(), "case {i} passed validate");
+        }
     }
 
     #[test]
@@ -439,5 +660,55 @@ mod tests {
             .query_indices_from_uvec(radec_to_uvec(deg2rad(122.0), deg2rad(30.0)), deg2rad(3.0));
 
         assert_eq!(by_radec, by_uvec);
+    }
+    /// Regression for the polar RA-span bug: every latitude bin's RA span
+    /// must be sized for its polar edge, not its center, or queries within
+    /// a few degrees of either pole miss most of their stars. Compares the
+    /// indexed query against a brute-force dot-product scan on a uniform
+    /// synthetic sky at declinations from the equator to 89.5°.
+    #[test]
+    fn cone_query_matches_brute_force_near_poles() {
+        // Deterministic xorshift64* — keeps the test dependency-free.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut unit = move || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / (1u32 << 24) as f32
+        };
+        let stars: Vec<Star> = (0..50_000)
+            .map(|i| {
+                let z = 2.0 * unit() - 1.0;
+                Star {
+                    id: i,
+                    ra_rad: unit() * TAU,
+                    dec_rad: z.asin(),
+                    mag: 5.0,
+                }
+            })
+            .collect();
+        let catalog = StarCatalog::new(16, stars);
+
+        for dec_deg in [0.0f32, 45.0, 80.0, 85.0, 88.0, 89.5, -89.5, -87.0] {
+            for radius_deg in [1.0f32, 3.0, 7.0, 20.0, 45.0] {
+                for ra_deg in [10.0f32, 100.0, 200.0, 300.0] {
+                    let dir = radec_to_uvec(deg2rad(ra_deg), deg2rad(dec_deg));
+                    let radius = deg2rad(radius_deg);
+                    let got = catalog.query_indices_from_uvec(dir, radius);
+                    let cos_r = radius.cos();
+                    let expected: Vec<usize> = catalog
+                        .stars
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| dir.dot(&s.uvec()) >= cos_r)
+                        .map(|(i, _)| i)
+                        .collect();
+                    assert_eq!(
+                        got, expected,
+                        "cone query at dec {dec_deg}°, ra {ra_deg}°, radius {radius_deg}°"
+                    );
+                }
+            }
+        }
     }
 }

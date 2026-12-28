@@ -9,33 +9,65 @@ mod centroid;
 mod distortion;
 mod extraction;
 mod helpers;
+mod logging;
 mod solve_result;
 mod solver_database;
+mod threads;
 
 use pyo3::prelude::*;
 use pyo3::types::PyDateTime;
+use std::sync::OnceLock;
+
+static LOGGER: OnceLock<&'static logging::PyLogger> = OnceLock::new();
 
 /// tetra3rs: Fast star plate solver
 ///
 /// A Rust implementation of the tetra3 star plate solving algorithm,
 /// exposed to Python via PyO3.
-#[pymodule]
+// `gil_used = true`: not audited or tested under free-threaded Python (no
+// cp3xxt wheels are built), so importing it there re-enables the GIL rather
+// than claiming support. pyo3 ≥ 0.28 otherwise defaults to `false`.
+#[pymodule(gil_used = true)]
 fn tetra3rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Route the crate's `log` records into Python's `logging` (logger names
+    // follow the Rust module path, e.g. `tetra3.solver.solve`). Levels are
+    // cached per logger so disabled messages never take the GIL — solves run
+    // detached. `reset_log_cache()` re-reads them after a level change.
+    // `install` fails only if a logger is already set; keep that one.
+    if let Ok(logger) = logging::PyLogger::install() {
+        let _ = LOGGER.set(logger);
+    }
     m.add_class::<centroid::PyCentroid>()?;
     m.add_class::<catalog_star::PyCatalogStar>()?;
     m.add_class::<camera_model::PyCameraModel>()?;
     m.add_class::<calibrate::PyCalibrateResult>()?;
     m.add_class::<extraction::PyExtractionResult>()?;
+    m.add_class::<extraction::PyCentroidExtractor>()?;
     m.add_class::<solve_result::PySolveResult>()?;
     m.add_class::<solve_result::PySolveFailure>()?;
     m.add_class::<solver_database::PySolverDatabase>()?;
     m.add_class::<distortion::PyRadialDistortion>()?;
     m.add_class::<distortion::PyPolynomialDistortion>()?;
     m.add_function(wrap_pyfunction!(extraction::extract_centroids, m)?)?;
-    m.add_function(wrap_pyfunction!(extraction::extract_centroids_fast, m)?)?;
     m.add_function(wrap_pyfunction!(earth_barycentric_velocity, m)?)?;
+    m.add_function(wrap_pyfunction!(reset_log_cache, m)?)?;
     m.add("__git_hash__", env!("TETRA3RS_GIT_HASH"))?;
     Ok(())
+}
+
+/// Re-read Python logging levels for tetra3rs log records.
+///
+/// tetra3rs forwards its Rust log records to Python's ``logging`` (logger
+/// names follow the Rust module path, e.g. ``tetra3.solver.solve``). Each
+/// logger's effective level is cached on first use so that disabled messages
+/// cost nothing inside the solver; call this after changing a level (e.g.
+/// ``logging.getLogger("tetra3").setLevel(logging.DEBUG)``) so the change
+/// takes effect.
+#[pyfunction]
+fn reset_log_cache() {
+    if let Some(logger) = LOGGER.get() {
+        logger.reset();
+    }
 }
 
 /// Approximate Earth barycentric velocity in km/s (ICRS equatorial frame).

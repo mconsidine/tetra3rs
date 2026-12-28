@@ -4,7 +4,8 @@
 //! distance, then assign greedily so each point and each prediction is used
 //! at most once.
 
-use std::ops::{Add, Mul, Sub};
+use crate::prelude::*;
+use core::ops::{Add, Mul, Sub};
 
 /// Coordinate scalar for the matcher — implemented for `f32` and `f64` so each
 /// caller keeps its native precision (and bit-identical results).
@@ -31,6 +32,8 @@ pub(super) struct MatchScratch<F = f64> {
     used_pred: Vec<bool>,
     /// Resulting `(point_idx, catalog_star_idx)` matches.
     matches: Vec<(usize, usize)>,
+    /// Squared distance of each accepted match, aligned with `matches`.
+    matched_d2: Vec<F>,
 }
 
 impl<F> MatchScratch<F> {
@@ -39,7 +42,13 @@ impl<F> MatchScratch<F> {
     /// avoid the copy `.to_vec()` on the returned slice would incur, while
     /// still reusing the (larger) candidate/flag buffers across calls.
     pub(super) fn take_matches(&mut self) -> Vec<(usize, usize)> {
-        std::mem::take(&mut self.matches)
+        core::mem::take(&mut self.matches)
+    }
+
+    /// Squared distances of the last computed match set, aligned with the
+    /// matches (still valid after [`Self::take_matches`]).
+    pub(super) fn matched_d2(&self) -> &[F] {
+        &self.matched_d2
     }
 }
 
@@ -76,7 +85,7 @@ pub(super) fn greedy_unique_matches<'a, F: MatchCoord>(
     }
 
     // Sort by distance (closest first)
-    candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
 
     // Greedy unique 1-to-1 assignment
     let used_point = &mut scratch.used_point;
@@ -87,12 +96,15 @@ pub(super) fn greedy_unique_matches<'a, F: MatchCoord>(
     used_pred.resize(predicted.len(), false);
     let matches = &mut scratch.matches;
     matches.clear();
+    let matched_d2 = &mut scratch.matched_d2;
+    matched_d2.clear();
 
-    for &(_, pt_idx, pred_idx) in candidates.iter() {
+    for &(d2, pt_idx, pred_idx) in candidates.iter() {
         if !used_point[pt_idx] && !used_pred[pred_idx] {
             used_point[pt_idx] = true;
             used_pred[pred_idx] = true;
             matches.push((pt_idx, predicted[pred_idx].0));
+            matched_d2.push(d2);
         }
     }
 

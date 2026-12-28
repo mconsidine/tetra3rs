@@ -12,15 +12,15 @@
 //!
 //! ## Scope & caveats
 //!
-//! - **Instrumented paths:** only the lost-in-space solve (`solve::solve_at_fov`)
+//! - **Instrumented paths:** only the lost-in-space solve (`pattern_search::PatternSearch`)
 //!   and its `wcs_refine`. The tracking/hint path (`track.rs`) and database
 //!   generation are **not** instrumented — profiling a tracking workload yields
 //!   empty buckets for the solve loop.
 //! - **Threading:** accumulators are `thread_local`, so [`snapshot`] reports only
 //!   the calling thread. A solve is single-threaded today; if solves are ever run
 //!   in parallel, per-thread results would need to be merged by the caller.
-//! - **Observer cost:** counting inside very hot leaves (e.g. `wcs_radec` fires
-//!   ~1000×/solve) adds a few ns per call via the `RefCell` borrow, which
+//! - **Observer cost:** counting inside very hot leaves (hundreds of calls per
+//!   solve) adds a few ns per call via the `RefCell` borrow, which
 //!   slightly inflates the *absolute* timing of the enclosing span. Counts
 //!   themselves are exact; relative splits from `timed!` spans around larger
 //!   blocks are reliable.
@@ -39,7 +39,7 @@ use std::collections::HashMap;
 /// instrumentation sites and any reporting harness. Using these consts instead
 /// of string literals keeps the two in sync and makes typos a compile error.
 pub mod buckets {
-    // ── solver hot loop (solve::solve_at_fov) ──
+    // ── solver hot loop (pattern_search::PatternSearch::pass_at_fov) ──
     /// Image-side sorted edge angles + ratios (the N×N-precompute target).
     pub const IMAGE_EDGES: &str = "image_edges";
     /// Catalog-side sorted edge angles + ratios per surviving candidate.
@@ -67,8 +67,6 @@ pub mod buckets {
     pub const WCS_OUTER: &str = "wcs_outer";
     /// Number of inner least-squares iterations.
     pub const WCS_INNER: &str = "wcs_inner";
-    /// `sv_to_radec` (atan2 + asin) invocations.
-    pub const WCS_RADEC: &str = "wcs_radec";
     /// Phase-D re-association: catalog cone query (timed).
     pub const WCS_REASSOC_QUERY: &str = "wcs_reassoc_query";
     /// Phase-D re-association: project nearby catalog stars to pixels (timed).

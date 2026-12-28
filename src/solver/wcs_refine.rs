@@ -3,9 +3,8 @@
 //! After the initial 4-star pattern match provides a seed rotation via SVD (Wahba's problem),
 //! this module refines the solution by fitting 3 parameters per image:
 //! **rotation angle θ** and **tangent-plane offset (dξ₀, dη₀)**, with the pixel
-//! scale locked by the caller — the LIS path locks it to the pattern-match
-//! refined FOV (robust to a wrong focal-length estimate), while the tracking
-//! path locks it to the CameraModel's 1/f.
+//! scale locked by the caller. Tracking uses the camera scale. Blind solving
+//! uses the pattern scale unless a distortion model supplies a consistent scale.
 //!
 //! This constrained approach (vs. the full 6-DOF CD matrix fit) avoids degeneracy
 //! between the linear part of the distortion polynomial and the per-image attitude,
@@ -23,10 +22,12 @@
 //!    f. Re-associate: project catalog stars to pixel space, match to centroids.
 //!    g. Converge when updates vanish, no outliers rejected, and match set is stable.
 
+use crate::prelude::*;
+use log::debug;
 use numeris::{Matrix3, Vector3};
-use tracing::debug;
 
 use super::matching::{greedy_unique_matches, MatchScratch};
+use super::solve::StarVectors;
 use crate::starcatalog::StarCatalog;
 
 #[cfg(feature = "profile")]
@@ -79,7 +80,9 @@ pub fn inverse_tan_project(xi: f64, eta: f64, crval_ra: f64, crval_dec: f64) -> 
     let sin_c = c.sin();
     let cos_c = c.cos();
 
-    let dec = (cos_c * sin_dec0 + eta * sin_c * cos_dec0 / rho).asin();
+    let dec = (cos_c * sin_dec0 + eta * sin_c * cos_dec0 / rho)
+        .clamp(-1.0, 1.0)
+        .asin();
     let ra = crval_ra + (xi * sin_c).atan2(rho * cos_dec0 * cos_c - eta * sin_dec0 * sin_c);
     (ra, dec)
 }
@@ -150,8 +153,8 @@ fn solve_3x3(a: &[[f64; 3]; 3], b: &[f64; 3]) -> Option<[f64; 3]> {
                 max_row = row;
             }
         }
-        if max_abs < 1e-30 {
-            return None; // singular
+        if max_abs < 1e-30 || !max_abs.is_finite() {
+            return None; // singular, or NaN/inf contaminated
         }
 
         // Swap rows
@@ -184,7 +187,12 @@ fn solve_3x3(a: &[[f64; 3]; 3], b: &[f64; 3]) -> Option<[f64; 3]> {
         x[i] = sum / m[i][i];
     }
 
-    Some(x)
+    // NaN/inf anywhere in the system propagates here; never hand it back.
+    if x.iter().all(|v| v.is_finite()) {
+        Some(x)
+    } else {
+        None
+    }
 }
 
 // ── Constrained prediction helpers ──────────────────────────────────────────
@@ -200,52 +208,34 @@ fn predict_tanplane(px: f64, py: f64, cos_t: f64, sin_t: f64, ps: f64) -> (f64, 
     (xi, eta)
 }
 
-/// Precomputed per-star projection inputs: right ascension plus the sine and
-/// cosine of declination. Decoded once from the ICRS unit vector and reused
-/// across every refinement pass (the `atan2`/`asin`/`sin`/`cos` would otherwise
-/// be recomputed for the same star on every iteration).
-#[derive(Clone, Copy)]
-struct StarRaDec {
-    ra: f64,
-    sin_dec: f64,
-    cos_dec: f64,
-}
+/// Tangent-plane basis at CRVAL, `[e_ξ, e_η, boresight]` in ICRS — the
+/// camera rows of [`camera_rows_f64`] at θ = 0. Built once per fit pass
+/// (CRVAL moves between passes) and shared by every star in the pass.
+type TanBasis = [[f64; 3]; 3];
 
-/// Decode a catalog star's ICRS unit vector into [`StarRaDec`].
 #[inline]
-fn star_radec(sv: &[f32; 3]) -> StarRaDec {
-    #[cfg(feature = "profile")]
-    profiling::count(buckets::WCS_RADEC, 1);
-    let ra = (sv[1] as f64).atan2(sv[0] as f64);
-    let dec = (sv[2] as f64).asin();
-    StarRaDec {
-        ra,
-        sin_dec: dec.sin(),
-        cos_dec: dec.cos(),
-    }
+fn tan_basis(crval_ra: f64, crval_dec: f64) -> TanBasis {
+    camera_rows_f64(0.0, crval_ra, crval_dec)
 }
 
-/// TAN projection from precomputed star coords and precomputed CRVAL sin/cos.
+/// TAN projection of a catalog unit vector onto the tangent plane spanned by
+/// `basis` (see [`tan_basis`]).
 ///
-/// Equivalent to [`tan_project`] but takes a [`StarRaDec`] (star dec sin/cos
-/// already known) and the CRVAL declination sin/cos hoisted out of the per-star
-/// loop, leaving only `cos(da)`/`sin(da)` to compute per call.
+/// Equivalent to [`tan_project`] with no per-star transcendentals: for a unit
+/// vector `v`, `v·boresight` is the gnomonic denominator and `(v·e_ξ, v·e_η)`
+/// its numerators (Calabretta & Greisen 2002, §5.1.1, in Cartesian form).
+/// This is the same math Phase-D re-association already uses; it replaces the
+/// former per-star `atan2`/`asin`/`sin`/`cos` decode plus per-pass `cos(Δα)`/
+/// `sin(Δα)`. Returns `None` for a star on or behind the tangent plane.
 #[inline]
-fn tan_project_pre(
-    s: &StarRaDec,
-    crval_ra: f64,
-    sin_dec0: f64,
-    cos_dec0: f64,
-) -> Option<(f64, f64)> {
-    let da = s.ra - crval_ra;
-    let cos_da = da.cos();
-    let denom = s.sin_dec * sin_dec0 + s.cos_dec * cos_dec0 * cos_da;
+fn tan_project_vec(sv: &[f32; 3], basis: &TanBasis) -> Option<(f64, f64)> {
+    let v = [sv[0] as f64, sv[1] as f64, sv[2] as f64];
+    let dot = |r: &[f64; 3]| r[0] * v[0] + r[1] * v[1] + r[2] * v[2];
+    let denom = dot(&basis[2]);
     if denom <= 1e-12 {
         return None;
     }
-    let xi = s.cos_dec * da.sin() / denom;
-    let eta = (s.sin_dec * cos_dec0 - s.cos_dec * sin_dec0 * cos_da) / denom;
-    Some((xi, eta))
+    Some((dot(&basis[0]) / denom, dot(&basis[1]) / denom))
 }
 
 /// Accumulate one matched star's contribution to the 3-parameter
@@ -312,34 +302,86 @@ pub struct WcsRefineResult {
     pub matches: Vec<(usize, usize)>,
     /// RMSE of angular residuals in radians.
     pub rmse_rad: f64,
+    /// Covariance of the fitted parameters `[θ, ξ₀, η₀]` (rad²): roll about
+    /// the boresight and the tangent-plane offsets of the boresight, East and
+    /// North at CRVAL. `σ²·(JᵀJ)⁻¹` with `σ² = Σ residual² / (2n − 3)`; the
+    /// diagonal is `+∞` when the fit is unconstrained (fewer than 2 matches)
+    /// or the normal matrix is singular.
+    pub covariance: [[f64; 3]; 3],
+}
+
+/// Covariance of `[θ, ξ₀, η₀]` from the normal matrix `JᵀJ` of the
+/// converged fit, the sum of squared residuals, and the number of matched
+/// stars (two residual components each). See [`WcsRefineResult::covariance`].
+fn covariance_from_normal(ata: &[[f64; 3]; 3], sum_r2: f64, n_matches: usize) -> [[f64; 3]; 3] {
+    const UNCONSTRAINED: [[f64; 3]; 3] = [
+        [f64::INFINITY, 0.0, 0.0],
+        [0.0, f64::INFINITY, 0.0],
+        [0.0, 0.0, f64::INFINITY],
+    ];
+    let dof = 2 * n_matches as i64 - 3;
+    if dof < 1 {
+        return UNCONSTRAINED;
+    }
+    let sigma2 = sum_r2 / dof as f64;
+    // (JᵀJ)⁻¹ column by column.
+    let mut inv = [[0.0f64; 3]; 3];
+    for col in 0..3 {
+        let mut e = [0.0f64; 3];
+        e[col] = 1.0;
+        let Some(x) = solve_3x3(ata, &e) else {
+            return UNCONSTRAINED;
+        };
+        for row in 0..3 {
+            inv[row][col] = x[row];
+        }
+    }
+    // Symmetrize (the two triangles differ only by solver rounding).
+    let mut cov = [[0.0f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            cov[i][j] = sigma2 * 0.5 * (inv[i][j] + inv[j][i]);
+        }
+    }
+    cov
+}
+
+/// Normal matrix `JᵀJ` of the 3-parameter fit over `matches` at the given
+/// `(θ, CRVAL)` (no right-hand side), and the number of stars that projected
+/// validly.
+fn normal_matrix(
+    matches: &[(usize, usize)],
+    star_vectors: StarVectors<'_>,
+    centroids_px: &[(f64, f64)],
+    theta: f64,
+    crval_ra: f64,
+    crval_dec: f64,
+    ps: f64,
+) -> ([[f64; 3]; 3], usize) {
+    let cos_t = theta.cos();
+    let sin_t = theta.sin();
+    let basis = tan_basis(crval_ra, crval_dec);
+    let mut ata = [[0.0f64; 3]; 3];
+    let mut atb = [0.0f64; 3];
+    let mut n = 0usize;
+    for &(cent_idx, cat_idx) in matches {
+        if tan_project_vec(&star_vectors.get(cat_idx), &basis).is_none() {
+            continue;
+        }
+        let (px, py) = centroids_px[cent_idx];
+        accumulate_normal_equations(&mut ata, &mut atb, px, py, cos_t, sin_t, ps, 0.0, 0.0);
+        n += 1;
+    }
+    (ata, n)
 }
 
 // ── Main refinement entry point ─────────────────────────────────────────────
 
-/// MAD → σ scale factor for a Gaussian distribution.
-const MAD_SCALE: f64 = 1.4826;
-
 /// Robust statistics of a residual list: the median residual and the
-/// MAD-derived standard-deviation estimate (`MAD_SCALE · MAD`).
-///
-/// Both the median and the median-absolute-deviation use the simple midpoint of
-/// the sorted values (`v[len / 2]`) — the refinement's existing convention.
+/// MAD-derived standard-deviation estimate. See [`crate::stats::median_mad_sigma`].
 fn residual_median_sigma(residuals: &[(usize, f64)]) -> (f64, f64) {
-    // Only the single midpoint order statistic `v[len/2]` is needed from each
-    // list (the refinement's existing "median = sorted midpoint" convention), so
-    // a partial selection yields the identical element with less work than a full
-    // sort. `select_nth_unstable_by` places the k-th smallest at index k under
-    // the given comparator — the same value `sort_by` would put there.
-    let cmp = |a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
     let mut res_vals: Vec<f64> = residuals.iter().map(|&(_, r)| r).collect();
-    let mid = res_vals.len() / 2;
-    res_vals.select_nth_unstable_by(mid, cmp);
-    let median = res_vals[mid];
-    let mut abs_devs: Vec<f64> = res_vals.iter().map(|r| (r - median).abs()).collect();
-    let mid_dev = abs_devs.len() / 2;
-    abs_devs.select_nth_unstable_by(mid_dev, cmp);
-    let mad = abs_devs[mid_dev];
-    (median, MAD_SCALE * mad)
+    crate::stats::median_mad_sigma(&mut res_vals)
 }
 
 /// Sigma-clip factor for MAD-based outlier rejection (Phase C and the final
@@ -378,7 +420,7 @@ fn mad_clip_matches(
 /// pairs; matches whose star projects behind the tangent plane are skipped.
 fn compute_residuals(
     matches: &[(usize, usize)],
-    match_radec: &[StarRaDec],
+    star_vectors: StarVectors<'_>,
     centroids_px: &[(f64, f64)],
     theta: f64,
     crval_ra: f64,
@@ -387,14 +429,11 @@ fn compute_residuals(
 ) -> Vec<(usize, f64)> {
     let cos_t = theta.cos();
     let sin_t = theta.sin();
-    let sin_dec0 = crval_dec.sin();
-    let cos_dec0 = crval_dec.cos();
+    let basis = tan_basis(crval_ra, crval_dec);
 
     let mut residuals: Vec<(usize, f64)> = Vec::with_capacity(matches.len());
-    for (match_idx, &(cent_idx, _)) in matches.iter().enumerate() {
-        if let Some((xi_cat, eta_cat)) =
-            tan_project_pre(&match_radec[match_idx], crval_ra, sin_dec0, cos_dec0)
-        {
+    for (match_idx, &(cent_idx, cat_idx)) in matches.iter().enumerate() {
+        if let Some((xi_cat, eta_cat)) = tan_project_vec(&star_vectors.get(cat_idx), &basis) {
             let (px, py) = centroids_px[cent_idx];
             let (xi_pred, eta_pred) = predict_tanplane(px, py, cos_t, sin_t, ps);
             let dxi = xi_pred - xi_cat;
@@ -412,7 +451,7 @@ fn compute_residuals(
 /// equations are singular — callers skip the update / stop iterating.
 fn ls_fit_once(
     matches: &[(usize, usize)],
-    match_radec: &[StarRaDec],
+    star_vectors: StarVectors<'_>,
     centroids_px: &[(f64, f64)],
     theta: f64,
     crval_ra: f64,
@@ -421,18 +460,15 @@ fn ls_fit_once(
 ) -> Option<[f64; 3]> {
     let cos_t = theta.cos();
     let sin_t = theta.sin();
-    // CRVAL changes between passes; hoist its sin/cos out of the per-star loop.
-    let sin_dec0 = crval_dec.sin();
-    let cos_dec0 = crval_dec.cos();
+    // CRVAL changes between passes; build its tangent basis once per pass.
+    let basis = tan_basis(crval_ra, crval_dec);
 
     let mut ata = [[0.0f64; 3]; 3];
     let mut atb = [0.0f64; 3];
     let mut n_valid = 0u32;
 
-    for (i, &(cent_idx, _)) in matches.iter().enumerate() {
-        let Some((xi_cat, eta_cat)) =
-            tan_project_pre(&match_radec[i], crval_ra, sin_dec0, cos_dec0)
-        else {
+    for &(cent_idx, cat_idx) in matches {
+        let Some((xi_cat, eta_cat)) = tan_project_vec(&star_vectors.get(cat_idx), &basis) else {
             continue;
         };
 
@@ -458,6 +494,62 @@ fn ls_fit_once(
     solve_3x3(&ata, &atb)
 }
 
+/// Fit the attitude at fixed scale for exactly the supplied correspondences.
+fn fit_matches(
+    matches: &[(usize, usize)],
+    star_vectors: StarVectors<'_>,
+    centroids_px: &[(f64, f64)],
+    mut theta: f64,
+    mut crval_ra: f64,
+    mut crval_dec: f64,
+    ps: f64,
+) -> (f64, f64, f64) {
+    const CONVERGENCE_RAD: f64 = 1e-12;
+    for inner_iter in 0..10 {
+        if matches.len() < 3 {
+            break;
+        }
+        #[cfg(feature = "profile")]
+        profiling::count(buckets::WCS_INNER, 1);
+
+        let Some(sol) = ls_fit_once(
+            matches,
+            star_vectors,
+            centroids_px,
+            theta,
+            crval_ra,
+            crval_dec,
+            ps,
+        ) else {
+            debug!("WCS refine: LS fit failed (too few valid or singular), aborting");
+            break;
+        };
+
+        let [d_theta, dxi_0, deta_0] = sol;
+
+        // Update theta and CRVAL
+        theta += d_theta;
+        let (new_ra, new_dec) = inverse_tan_project(dxi_0, deta_0, crval_ra, crval_dec);
+        crval_ra = new_ra;
+        crval_dec = new_dec;
+
+        debug!(
+            "  inner {}: δθ={:.3e}°, offset=({:.3e}, {:.3e}) rad",
+            inner_iter,
+            d_theta.to_degrees(),
+            dxi_0,
+            deta_0,
+        );
+
+        // Check convergence
+        if d_theta.abs() < 1e-10 && dxi_0.abs() + deta_0.abs() < CONVERGENCE_RAD {
+            break;
+        }
+    }
+
+    (theta, crval_ra, crval_dec)
+}
+
 /// Constrained iterative WCS TAN-projection refinement.
 ///
 /// Starting from an initial rotation matrix (from the SVD pattern match) and an initial
@@ -471,7 +563,8 @@ fn ls_fit_once(
 /// * `initial_matches` — initial matched pairs `(centroid_local_idx, catalog_star_idx)`.
 /// * `centroids_px` — pixel coordinates of centroids after undistortion and CRPIX
 ///   subtraction, with parity already applied. Indexed by local_idx (brightness-sorted).
-/// * `star_vectors` — catalog star ICRS unit vectors, indexed by catalog star index.
+/// * `star_vectors` — catalog star ICRS unit vectors (aberration-corrected on
+///   access when the solve asked for it), indexed by catalog star index.
 /// * `star_catalog` — spatial index for cone queries.
 /// * `pixel_scale` — radians per pixel (1/focal_length_px from CameraModel).
 /// * `parity_flip` — whether the image x-axis is flipped.
@@ -488,7 +581,7 @@ pub fn wcs_refine(
     initial_rotation: &Matrix3<f32>,
     initial_matches: &[(usize, usize)],
     centroids_px: &[(f64, f64)],
-    star_vectors: &[[f32; 3]],
+    star_vectors: StarVectors<'_>,
     star_catalog: &StarCatalog,
     pixel_scale: f64,
     parity_flip: bool,
@@ -496,9 +589,6 @@ pub fn wcs_refine(
     max_match_centroids: usize,
     max_iterations: u32,
 ) -> WcsRefineResult {
-    // ── Constants ────────────────────────────────────────────────────────
-    const CONVERGENCE_RAD: f64 = 1e-12; // tangent-plane offset convergence
-
     let ps = pixel_scale;
     let inv_ps = 1.0 / ps; // focal_length_px
 
@@ -508,7 +598,8 @@ pub fn wcs_refine(
     let by = initial_rotation[(2, 1)] as f64;
     let bz = initial_rotation[(2, 2)] as f64;
     let mut crval_ra = by.atan2(bx);
-    let mut crval_dec = bz.asin();
+    // f32 rotation rows can round a hair past ±1; asin would return NaN.
+    let mut crval_dec = bz.clamp(-1.0, 1.0).asin();
 
     // Extract initial theta from rotation matrix
     // Camera +X direction in ICRS = first row of R
@@ -581,64 +672,26 @@ pub fn wcs_refine(
     let mut match_scratch = MatchScratch::default();
 
     // ── Outer refinement loop ───────────────────────────────────────────
+    let mut needs_refit = false;
     for outer_iter in 0..max_iterations {
         #[cfg(feature = "profile")]
         profiling::count(buckets::WCS_OUTER, 1);
-        // Precompute per-star (ra, sin_dec, cos_dec) for the current match set
-        // once; reused by Phase A's inner loop and Phase B. The values depend
-        // only on the star, not on θ/CRVAL.
-        let match_radec: Vec<StarRaDec> = current_matches
-            .iter()
-            .map(|&(_, cat_idx)| star_radec(&star_vectors[cat_idx]))
-            .collect();
-
         // ── Phase A: LS fit (δθ, dξ₀, dη₀) ──────────────────────────
-        for inner_iter in 0..10 {
-            if current_matches.len() < 3 {
-                break;
-            }
-            #[cfg(feature = "profile")]
-            profiling::count(buckets::WCS_INNER, 1);
-
-            let Some(sol) = ls_fit_once(
-                &current_matches,
-                &match_radec,
-                centroids_px,
-                theta,
-                crval_ra,
-                crval_dec,
-                ps,
-            ) else {
-                debug!("WCS refine: LS fit failed (too few valid or singular), aborting");
-                break;
-            };
-
-            let [d_theta, dxi_0, deta_0] = sol;
-
-            // Update theta and CRVAL
-            theta += d_theta;
-            let (new_ra, new_dec) = inverse_tan_project(dxi_0, deta_0, crval_ra, crval_dec);
-            crval_ra = new_ra;
-            crval_dec = new_dec;
-
-            debug!(
-                "  inner {}: δθ={:.3e}°, offset=({:.3e}, {:.3e}) rad",
-                inner_iter,
-                d_theta.to_degrees(),
-                dxi_0,
-                deta_0,
-            );
-
-            // Check convergence
-            if d_theta.abs() < 1e-10 && dxi_0.abs() + deta_0.abs() < CONVERGENCE_RAD {
-                break;
-            }
-        }
+        (theta, crval_ra, crval_dec) = fit_matches(
+            &current_matches,
+            star_vectors,
+            centroids_px,
+            theta,
+            crval_ra,
+            crval_dec,
+            ps,
+        );
+        needs_refit = false;
 
         // ── Phase B: Compute residuals ──────────────────────────────────
         let residuals = compute_residuals(
             &current_matches,
-            &match_radec,
+            star_vectors,
             centroids_px,
             theta,
             crval_ra,
@@ -667,15 +720,11 @@ pub fn wcs_refine(
                     median + CLIP_NSIGMA * sigma_est,
                 );
                 current_matches = keep;
+                needs_refit = true;
             }
         }
 
         // ── Phase D: Re-associate (search for new inliers) ─────────────
-        // Run every iteration (including the first): Phase A has already
-        // converged the LS this pass, so the re-association is meaningful, and
-        // detecting a stable match set here lets us break without burning an
-        // extra confirming iteration. `n_rejected` keeps the existing
-        // clip-driven behavior.
         {
             // Pixel radius for matching
             let radius_px = match_radius_rad as f64 / ps;
@@ -722,15 +771,19 @@ pub fn wcs_refine(
                 None => true,
             };
             if need_query {
+                // The cached query reads the catalog's precomputed unit
+                // vectors instead of recomputing each candidate's with
+                // `sin`/`cos` — same star set, ~4x cheaper.
                 let idx = timed!(
                     buckets::WCS_REASSOC_QUERY,
-                    star_catalog.query_indices_from_uvec(
+                    star_catalog.query_indices_from_uvec_cached(
                         Vector3::from_array([
                             boresight[0] as f32,
                             boresight[1] as f32,
                             boresight[2] as f32,
                         ]),
                         (search_radius + requery_margin) as f32,
+                        star_vectors.base(),
                     )
                 );
                 #[cfg(feature = "profile")]
@@ -753,7 +806,7 @@ pub fn wcs_refine(
                 let mut kept = 0usize;
                 for k in 0..nearby_indices.len() {
                     let cat_idx = nearby_indices[k];
-                    let sv = &star_vectors[cat_idx];
+                    let sv = star_vectors.get(cat_idx);
                     let v = [sv[0] as f64, sv[1] as f64, sv[2] as f64];
                     let z = row_z[0] * v[0] + row_z[1] * v[1] + row_z[2] * v[2];
                     if z <= 1e-12 {
@@ -801,17 +854,29 @@ pub fn wcs_refine(
                         adaptive_radius_px,
                     );
                     current_matches = new_matches.to_vec();
+                    needs_refit = true;
                     continue;
                 }
             }
         }
 
-        // Converged: reaching here means re-association produced no change this
-        // iteration (a change would have `continue`d above), so the match set is
-        // stable. Break regardless of iteration index — Phase A already
-        // converged the LS fit on this set.
-        debug!("  outer {}: converged", outer_iter);
+        // Re-association did not change the post-clip set.
         break;
+    }
+
+    // Phase C may have removed stars without a subsequent re-association
+    // change. Phase D may also have replaced the set on the last iteration.
+    // Start final clipping with an attitude fitted to the retained stars.
+    if needs_refit {
+        (theta, crval_ra, crval_dec) = fit_matches(
+            &current_matches,
+            star_vectors,
+            centroids_px,
+            theta,
+            crval_ra,
+            crval_dec,
+            ps,
+        );
     }
 
     // ── Final MAD clip passes (clip-only, no re-association) ────────────
@@ -820,13 +885,9 @@ pub fn wcs_refine(
             break;
         }
 
-        let match_radec: Vec<StarRaDec> = current_matches
-            .iter()
-            .map(|&(_, cat_idx)| star_radec(&star_vectors[cat_idx]))
-            .collect();
         let residuals = compute_residuals(
             &current_matches,
-            &match_radec,
+            star_vectors,
             centroids_px,
             theta,
             crval_ra,
@@ -853,25 +914,15 @@ pub fn wcs_refine(
         );
         current_matches = keep;
 
-        // Re-fit theta + CRVAL on the cleaned set (one LS pass)
-        let keep_radec: Vec<StarRaDec> = current_matches
-            .iter()
-            .map(|&(_, cat_idx)| star_radec(&star_vectors[cat_idx]))
-            .collect();
-        if let Some(sol) = ls_fit_once(
+        (theta, crval_ra, crval_dec) = fit_matches(
             &current_matches,
-            &keep_radec,
+            star_vectors,
             centroids_px,
             theta,
             crval_ra,
             crval_dec,
             ps,
-        ) {
-            theta += sol[0];
-            let (new_ra, new_dec) = inverse_tan_project(sol[1], sol[2], crval_ra, crval_dec);
-            crval_ra = new_ra;
-            crval_dec = new_dec;
-        }
+        );
     }
 
     // ── Compute final residual statistics ────────────────────────────────
@@ -879,13 +930,9 @@ pub fn wcs_refine(
     // exist only for the debug log below, so the sort they need is skipped
     // entirely unless DEBUG logging is enabled (this runs once per solve on the
     // profiling-dominant path).
-    let final_radec: Vec<StarRaDec> = current_matches
-        .iter()
-        .map(|&(_, cat_idx)| star_radec(&star_vectors[cat_idx]))
-        .collect();
     let mut final_residuals: Vec<f64> = compute_residuals(
         &current_matches,
-        &final_radec,
+        star_vectors,
         centroids_px,
         theta,
         crval_ra,
@@ -896,17 +943,30 @@ pub fn wcs_refine(
     .map(|(_, r)| r)
     .collect();
 
+    let sum_r2: f64 = final_residuals.iter().map(|r| r * r).sum();
     let rmse = if final_residuals.is_empty() {
         0.0
     } else {
-        (final_residuals.iter().map(|r| r * r).sum::<f64>() / final_residuals.len() as f64).sqrt()
+        (sum_r2 / final_residuals.len() as f64).sqrt()
     };
+
+    // Parameter covariance at the converged fit (see `WcsRefineResult`).
+    let (ata, n_fit) = normal_matrix(
+        &current_matches,
+        star_vectors,
+        centroids_px,
+        theta,
+        crval_ra,
+        crval_dec,
+        ps,
+    );
+    let covariance = covariance_from_normal(&ata, sum_r2, n_fit);
 
     // Derive CD matrix from (theta, pixel_scale, parity)
     let cd = cd_from_theta(theta, ps, parity_flip);
 
-    if tracing::enabled!(tracing::Level::DEBUG) {
-        final_residuals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    if log::log_enabled!(log::Level::Debug) {
+        final_residuals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
         let p90e = if final_residuals.is_empty() {
             0.0
         } else {
@@ -930,6 +990,7 @@ pub fn wcs_refine(
         pixel_scale: ps,
         matches: current_matches,
         rmse_rad: rmse,
+        covariance,
     }
 }
 
@@ -1013,6 +1074,10 @@ fn camera_rows_f64(theta: f64, crval_ra: f64, crval_dec: f64) -> [[f64; 3]; 3] {
 ///
 /// # Returns
 /// `(rotation_matrix_f32, fov_rad_f32, parity_flip)`
+///
+/// Retained for tests (it cross-checks the parity conventions); production
+/// code builds the rotation with [`rotation_from_theta_crval`].
+#[cfg(test)]
 pub fn wcs_to_rotation(
     cd: &[[f64; 2]; 2],
     crval_ra: f64,
@@ -1082,6 +1147,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn refit_after_last_reassociation() {
+        // Four corner stars seed the fit. A fifth at the center, measured
+        // one pixel to the right, joins only in the last allowed pass.
+        let ps = 0.0001;
+        let mut pixels = [
+            (-100., -100.),
+            (100., -100.),
+            (100., 100.),
+            (-100., 100.),
+            (0., 0.),
+        ];
+        let stars = pixels
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y))| {
+                let (ra, dec) = inverse_tan_project(x * ps, y * ps, 1., 0.);
+                crate::Star {
+                    id: i as i64,
+                    ra_rad: ra as f32,
+                    dec_rad: dec as f32,
+                    mag: 1.,
+                }
+            })
+            .collect();
+        let catalog = StarCatalog::new(8, stars);
+        let vectors: Vec<_> = catalog
+            .stars()
+            .iter()
+            .map(|s| {
+                let v = s.uvec();
+                [v[0], v[1], v[2]]
+            })
+            .collect();
+        pixels[4].0 += 1.;
+        let fit = wcs_refine(
+            &rotation_from_theta_crval(0., 1., 0.),
+            &[(0, 0), (1, 1), (2, 2), (3, 3)],
+            &pixels,
+            StarVectors::with_observer_velocity(&vectors, None),
+            &catalog,
+            ps,
+            false,
+            0.001,
+            5,
+            1,
+        );
+        assert_eq!(fit.matches.len(), 5);
+        // The optimum shifts the boresight west by one fifth of a pixel.
+        assert!(((fit.crval_rad[0] - 1.) / ps + 0.2).abs() < 0.001);
+    }
+
+    #[test]
     fn test_tan_project_roundtrip() {
         let crval_ra = 1.2_f64;
         let crval_dec = 0.3_f64;
@@ -1114,7 +1231,7 @@ mod tests {
     fn test_tan_project_behind() {
         let crval_ra = 0.0;
         let crval_dec = 0.0;
-        assert!(tan_project(std::f64::consts::PI, 0.0, crval_ra, crval_dec).is_none());
+        assert!(tan_project(core::f64::consts::PI, 0.0, crval_ra, crval_dec).is_none());
     }
 
     #[test]
@@ -1151,6 +1268,23 @@ mod tests {
         let a = [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [1.0, 1.0, 1.0]];
         let b = [6.0, 12.0, 3.0];
         assert!(solve_3x3(&a, &b).is_none());
+    }
+
+    #[test]
+    fn covariance_from_normal_scales_the_inverse() {
+        // Diagonal normal matrix: cov = σ²·diag(1/a).
+        let ata = [[4.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]];
+        let n = 10; // dof = 17
+        let sum_r2 = 17.0 * 1e-10; // σ² = 1e-10
+        let cov = covariance_from_normal(&ata, sum_r2, n);
+        assert!((cov[0][0] - 1e-10 / 4.0).abs() < 1e-22);
+        assert!((cov[1][1] - 1e-10 / 2.0).abs() < 1e-22);
+        assert!((cov[2][2] - 1e-10).abs() < 1e-22);
+        assert_eq!(cov[0][1], 0.0);
+        // Unconstrained: too few stars, or singular normal matrix.
+        assert!(covariance_from_normal(&ata, 1.0, 1)[0][0].is_infinite());
+        let singular = [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        assert!(covariance_from_normal(&singular, 1.0, 10)[1][1].is_infinite());
     }
 
     #[test]
@@ -1230,7 +1364,7 @@ mod tests {
     #[test]
     fn test_wcs_to_rotation_simple() {
         // True pinhole: ps = 1/f where f = (W/2) / tan(fov/2).
-        let crval_ra = std::f64::consts::FRAC_PI_2;
+        let crval_ra = core::f64::consts::FRAC_PI_2;
         let crval_dec = 0.0;
         let fov_deg = 10.0_f64;
         let image_width = 1000u32;
