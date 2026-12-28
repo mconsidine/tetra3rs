@@ -1,44 +1,58 @@
 # tetra3rs
 
+Identify stars and recover a camera’s inertial pointing from a single exposure.
+{ .home-lead }
+
 [![Crates.io](https://img.shields.io/crates/v/tetra3)](https://crates.io/crates/tetra3)
 [![PyPI](https://img.shields.io/pypi/v/tetra3rs)](https://pypi.org/project/tetra3rs/)
 [![docs.rs](https://img.shields.io/docsrs/tetra3)](https://docs.rs/tetra3)
 [![License](https://img.shields.io/crates/l/tetra3)](https://github.com/ssmichael1/tetra3rs/blob/main/LICENSE)
 
-A fast, robust lost-in-space star plate solver written in Rust with Python bindings.
+tetra3rs is an astrometric plate solver written in Rust with Python bindings.
+It matches star positions in an image to a reference catalog to determine
+the camera’s orientation and the sky coordinates of each pixel.
+The solver requires an approximate horizontal field of view but no prior
+estimate of the pointing direction.
 
-Given a set of star centroids extracted from a camera image, tetra3rs identifies the stars against a catalog and returns the camera's pointing direction as a quaternion — no prior attitude estimate required.
+[**Plate solving example**](getting-started/quickstart.md){ .md-button .md-button--primary }
+[Python API](api/index.md){ .md-button }
+[Rust API](https://docs.rs/tetra3/){ .md-button }
 
-!!! warning "Alpha Status"
-    The core solver is based on well-vetted algorithms but has only been tested against a limited set of images. The API is not yet stable and may change between releases.
+## Identifying stars in a satellite exposure
 
-## Features
+NASA’s Transiting Exoplanet Survey Satellite (TESS) monitors stellar brightness
+to detect planets passing in front of their host stars. Figure 1 shows how
+tetra3rs identifies stars in a single exposure from Sector 1 (Camera 1, CCD 1).
+The matched stars establish the sky coordinates of the image center
+independently of the pointing recorded in the image header.
 
-- **Lost-in-space solving** — determines attitude from star patterns with no initial guess
-- **Fast** — geometric hashing of 4-star patterns with breadth-first (brightest-first) search
-- **Robust** — statistical verification via binomial false-positive probability
-- **Multiscale** — supports a range of field-of-view scales in a single database
-- **Proper motion** — propagates Gaia DR3 / Hipparcos catalog positions to any observation epoch
-- **Compact binary databases** — databases serialize with [postcard](https://docs.rs/postcard) in a portable, lightweight format
-- **Centroid extraction** — detect stars from in-memory pixel data with local background subtraction, matched-filter detection, run-length connected-region grouping, and sub-pixel peak refinement (accepts a decoded `DynamicImage` or a raw `&[f32]` pixel buffer)
-- **Camera model** — unified intrinsics struct (focal length, optical center, parity, distortion) used throughout the pipeline
-- **Distortion calibration** — fit SIP polynomial or Brown-Conrady radial distortion models from one or more solved images via `calibrate_camera`
-- **WCS output** — solve results include FITS-standard WCS fields (CD matrix, CRVAL) and pixel↔sky coordinate conversion methods
-- **Stellar aberration** — optional correction for the ~20″ apparent shift caused by the observer's barycentric velocity
+![Full detector field and enlarged central region showing catalog matches around the image center](assets/tess-solve.png)
 
-## Quick Links
+**Figure 1. Star identification in a TESS exposure.** The left panel plots
+9,936 measured source positions (gray points). Turquoise circles identify the
+317 sources matched to catalog stars. The right panel enlarges the region
+outlined in gold. The solution places the image center (gold cross) at
+**right ascension 319.529° and declination −41.107°**.
 
-| | |
+## Applications
+
+| Objective | Method |
 |---|---|
-| **[Installation](getting-started/installation.md)** | Install from PyPI or build from source |
-| **[Quick Start](getting-started/quickstart.md)** | Get solving in minutes |
-| **[Concepts](concepts/algorithm.md)** | Understand the algorithm and coordinate conventions |
-| **[API Reference](api/index.md)** | Full Python API documentation |
-| **[Tutorials](tutorials/index.md)** | Interactive Jupyter notebook examples |
+| Process camera pixels | [Measure centroids](concepts/centroid-extraction.md) and [solve a field](guide/blind.md) |
+| Use existing star positions | [Check pixel coordinates](concepts/coordinates.md) and [choose a database](getting-started/catalog.md) |
+| Follow a sequence of frames | [Track from an attitude hint](concepts/tracking.md) |
+| Improve accuracy | [Calibrate distortion](guide/calibration.md) and [interpret uncertainty](concepts/uncertainty.md) |
+| Compare results with FITS | [Convert between pixels and sky](concepts/wcs.md) and [check validation results](validation.md) |
+| Deploy on a microcontroller | [Build without the standard library](getting-started/installation.md#no_std) |
+
+!!! warning "Alpha releases"
+    The API may change between releases. Check the
+    [changelog](https://github.com/ssmichael1/tetra3rs/blob/main/CHANGELOG.md)
+    for breaking changes and upgrade instructions.
 
 ## Credits
 
-This project is based upon the **tetra3** / **cedar-solve** algorithms:
+The solver builds on the **tetra3** and **cedar-solve** algorithms.
 
 - **[cedar-solve](https://github.com/smroid/cedar-solve)** — Steven Rosenthal's Python plate solver
 - **[tetra3](https://github.com/esa/tetra3)** — the original Python implementation by Gustav Pettersson at ESA

@@ -1,6 +1,6 @@
 [package]
 name = "tetra3-python"
-version = "0.9.0"
+version = "0.16.0"
 edition = "2021"
 publish = false
 
@@ -9,12 +9,15 @@ name = "tetra3rs"
 crate-type = ["cdylib"]
 
 [dependencies]
-tetra3 = { path = "..", features = ["image"] }
-pyo3 = { version = "0.28.1", features = ["extension-module"] }
-numpy = "0.28.0"
+tetra3 = { path = "..", features = ["image", "parallel"] }
+rayon = "1"
+pyo3 = { version = "0.30.1", features = ["extension-module"] }
+numpy = "0.30.0"
+log = "0.4"
+arc-swap = "1.9"
 postcard = { version = "1.0", features = ["alloc"] }
 serde = { version = "1.0", features = ["derive"] }
-numeris = { version = "0.5.14", features = ["std"] }
+numeris = { version = "0.6", features = ["std"] }
 
 [build-dependencies]
-pyo3-build-config = "0.28.1"
+pyo3-build-config = "0.30.1"

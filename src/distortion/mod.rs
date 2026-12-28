@@ -7,22 +7,22 @@
 //!
 //! # Supported models
 //!
-//! - [`Distortion::Radial`] — classic radial distortion with up to 3 coefficients (k1, k2, k3)
+//! - [`Distortion::Radial`] — Brown-Conrady radial (k1, k2, k3) + tangential (p1, p2) about a fitted optical center
 //! - [`Distortion::Polynomial`] — SIP-like polynomial distortion with arbitrary cross-terms
 //!
 //! # Usage
 //!
 //! Distortion models can be:
 //!
-//! 1. **Provided** to the solver via [`SolveConfig::distortion`](crate::SolveConfig) if the
-//!    distortion is already known (e.g. from a calibration procedure or FITS header).
+//! 1. **Provided** to the solver through the camera model
+//!    ([`CameraModel::distortion`](crate::CameraModel), passed via
+//!    [`SolveConfig::camera_model`](crate::SolveConfig)) if the distortion is
+//!    already known (e.g. from a calibration procedure or FITS header).
 //!
-//! 2. **Fitted** from one or more solve results — either through
-//!    [`calibrate_camera`] (which fits a SIP polynomial model and returns a
-//!    fully-populated [`CameraModel`](crate::CameraModel)) or directly via the internal radial
-//!    fitter for the simpler `(k1, k2, k3)` model.
-//!    Both fitters use iterative robust sigma-clipping to reject
-//!    mismatched stars.
+//! 2. **Fitted** from one or more solve results with [`calibrate_camera`],
+//!    which fits either model ([`DistortionModelType`]) and returns a
+//!    fully-populated [`CameraModel`](crate::CameraModel). The fit uses
+//!    iterative robust sigma-clipping to reject mismatched stars.
 
 pub(crate) mod calibrate;
 pub(crate) mod fit;
@@ -30,7 +30,7 @@ pub(crate) mod polynomial;
 pub(crate) mod radial;
 
 pub use calibrate::{calibrate_camera, CalibrateConfig, CalibrateResult, DistortionModelType};
-pub use polynomial::{num_coeffs, PolynomialDistortion};
+pub use polynomial::{num_coeffs, PolynomialDistortion, MAX_POLY_ORDER};
 pub use radial::RadialDistortion;
 
 /// Lens distortion model.
@@ -77,5 +77,16 @@ impl Distortion {
     /// Returns `true` if this is `Distortion::None`.
     pub fn is_none(&self) -> bool {
         matches!(self, Distortion::None)
+    }
+
+    /// Validate the inner model's invariants (see
+    /// [`PolynomialDistortion::validate`] / [`RadialDistortion::validate`]).
+    /// Call after deserializing from an untrusted source.
+    pub fn validate(&self) -> crate::Result<()> {
+        match self {
+            Distortion::None => Ok(()),
+            Distortion::Radial(r) => r.validate(),
+            Distortion::Polynomial(p) => p.validate(),
+        }
     }
 }

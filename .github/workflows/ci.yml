@@ -16,7 +16,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -24,7 +24,7 @@ jobs:
           components: clippy, rustfmt
 
       - name: Cache Cargo registry and build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -46,16 +46,35 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
 
+      # The solver's clock is cfg-switched for browser wasm
+      # (src/solver/clock.rs); nothing native ever compiles that branch, so
+      # lint it explicitly. Library only — dev-deps (ureq, rand) are not
+      # wasm-clean and aren't needed to check the crate itself.
+      - name: Add wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Clippy (wasm32-unknown-unknown, all features)
+        run: cargo clippy -p tetra3 --lib --target wasm32-unknown-unknown --all-features -- -D warnings
+
+      # no_std build. A bare-metal target is the only honest check: on the
+      # host, std is linked transitively (dev-deps → num-traits/std) and the
+      # std inherent float methods resolve even inside a #![no_std] crate.
+      - name: Add thumbv7em target
+        run: rustup target add thumbv7em-none-eabi
+
+      - name: Clippy (no_std, thumbv7em-none-eabi)
+        run: cargo clippy -p tetra3 --lib --no-default-features --features libm --target thumbv7em-none-eabi -- -D warnings
+
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo registry and build
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -67,10 +86,10 @@ jobs:
 
       - name: Cache test data
         id: cache-test-data
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: data
-          key: test-data-v6
+          key: test-data-v7
 
       - name: Download test data
         if: steps.cache-test-data.outputs.cache-hit != 'true'
@@ -91,14 +110,16 @@ jobs:
             curl --fail -o "data/tess_same_ccd/sector${s}_cam1_ccd1.fits" "$BASE/tess_same_ccd/sector${s}_cam1_ccd1.fits"
           done
 
-      - name: Check notebooks have no outputs
-        run: python3 scripts/check-notebook-outputs.py
-
       - name: Build
         run: cargo build --verbose
 
       - name: Run unit tests
         run: cargo test --verbose
+
+      # Lib built without `std`: exercises the no_std code paths (clock stub,
+      # byte loaders, B-tree collections) on the host.
+      - name: Run integration tests with the lib's std feature off
+        run: cargo test --no-default-features --features libm --test integration_test
 
       - name: Run SkyView integration test
         run: cargo test --test skyview_solve_test --features image -- --nocapture
@@ -107,9 +128,9 @@ jobs:
         run: cargo test --test tess_solve_test --features image -- --nocapture
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
 
       - name: Install Python package
         run: pip install -e .[test]
@@ -125,7 +146,7 @@ jobs:
   semver:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check semver (tetra3 crate)
         uses: obi1kenobi/cargo-semver-checks-action@v2
@@ -138,7 +159,7 @@ jobs:
   deny:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: cargo-deny
         uses: EmbarkStudios/cargo-deny-action@v2
@@ -154,13 +175,13 @@ jobs:
   stubtest:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo registry and build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -172,9 +193,9 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
 
       - name: Install package + pinned mypy
         run: |

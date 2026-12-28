@@ -96,8 +96,14 @@ impl PySolverDatabase {
             epoch_proper_motion_year,
             catalog_nside,
         };
-        let db = SolverDatabase::generate_from_gaia(&resolved_path, &config)
-            .map_err(crate::helpers::map_tetra3_err)?;
+        // Generation runs for seconds to minutes on pure-Rust data; release
+        // the GIL so other Python threads keep running. On the module's own
+        // pool: any rayon-parallel step must not use the global one (see
+        // `crate::threads`).
+        let db = crate::threads::run_default(py, || {
+            SolverDatabase::generate_from_gaia(&resolved_path, &config)
+        })?
+        .map_err(crate::helpers::map_tetra3_err)?;
         Ok(PySolverDatabase { inner: db })
     }
 
@@ -109,10 +115,17 @@ impl PySolverDatabase {
     }
 
     /// Load a database from a file.
+    ///
+    /// Raises OSError for file problems and ValueError when the file decodes
+    /// but fails the database's consistency validation (corrupt/tampered data
+    /// that would otherwise crash mid-solve).
     #[staticmethod]
-    fn load_from_file(path: &str) -> PyResult<Self> {
-        let db = SolverDatabase::load_from_file(path)
-            .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
+    fn load_from_file(py: Python<'_>, path: &str) -> PyResult<Self> {
+        // GIL released; the pattern-table decode and validation are
+        // multi-threaded and run on the module's own pool (fork-safe, see
+        // `crate::threads`).
+        let db = crate::threads::run_default(py, || SolverDatabase::load_from_file(path))?
+            .map_err(crate::helpers::map_tetra3_err)?;
         Ok(PySolverDatabase { inner: db })
     }
 
@@ -125,8 +138,10 @@ impl PySolverDatabase {
     ///
     /// * **Both modes:** ``camera_model`` / ``fov_estimate_*`` / ``image_*``,
     ///   ``match_radius``, ``match_threshold``, ``solve_timeout_ms``,
+    ///   ``max_patterns_checked``,
     ///   ``observer_velocity_km_s``.
-    /// * **Lost-in-space only:** ``fov_max_error``, ``match_max_error``.
+    /// * **Lost-in-space only:** ``fov_max_error``, ``match_max_error``,
+    ///   ``pattern_checking_stars``, ``initial_centroid_limit``.
     /// * **Tracking only** (ignored unless ``attitude_hint`` is set):
     ///   ``attitude_hint``, ``hint_uncertainty_*``, ``strict_hint``.
     ///
@@ -149,12 +164,26 @@ impl PySolverDatabase {
     ///         Can be used instead of image_width/image_height.
     ///     fov_max_error: Maximum FOV error in degrees. None = no filtering.
     ///     match_radius: Match distance as fraction of FOV. Default 0.01.
-    ///     match_threshold: False-positive probability budget for accepting a
-    ///         solution (candidate p-values are tested against this with a
-    ///         sequential multiple-comparison correction). Raising it (e.g. 1e-3)
-    ///         accepts weaker evidence — useful for very sparse fields at
-    ///         increased false-positive risk. Default 1e-5.
-    ///     solve_timeout_ms: Timeout in milliseconds. None = no timeout.
+    ///     match_threshold: Upper limit on the verification score (default 1e-5).
+    ///         Lost-in-space multiplies the inverse penalized likelihood ratio by
+    ///         the candidate index starting at one. Tracking scores a single candidate.
+    ///         Raising the threshold can help sparse fields solve at the cost of
+    ///         more false matches. It does not guarantee a false-positive rate.
+    ///     solve_timeout_ms: Wall-clock timeout in milliseconds. None = no
+    ///         timeout. Default 5000.
+    ///     max_patterns_checked: Maximum number of image 4-star patterns the
+    ///         lost-in-space search tests (summed over the FOV sweep) before
+    ///         giving up with ``'timeout'``. Bounds the search by work rather
+    ///         than wall time, so the outcome is the same on every machine.
+    ///         Composes with ``solve_timeout_ms`` — whichever trips first
+    ///         ends the search. None = unbounded. Default: sized so the
+    ///         5 s timeout normally trips first. Lost-in-space only.
+    ///     pattern_checking_stars: Number of brightest (well-separated)
+    ///         centroids the lost-in-space search forms 4-star patterns from;
+    ///         fainter centroids still take part in verification. Bounds a
+    ///         no-match search at C(N, 4) patterns per FOV value. Raise it
+    ///         when many of the brightest detections are not catalog stars.
+    ///         Must be >= 4. Default 24. Lost-in-space only.
     ///     match_max_error: Maximum edge-ratio error. None = use database value.
     ///         Values below the database's pattern quantization error are clamped up to it.
     ///     camera_model: A CameraModel specifying focal length, image dimensions,
@@ -182,21 +211,26 @@ impl PySolverDatabase {
     ///         the hint, nearest-neighbor matches them to centroids, and runs the
     ///         same verification + WCS refine path as lost-in-space. Typical use:
     ///         video-rate tracking where each frame's solve seeds the next.
-    ///         Succeeds with as few as 3 matched stars (vs. 4 for LIS). On
+    ///         Succeeds with as few as 3 matched stars (LIS needs at least 5 usable centroids). On
     ///         failure falls back to lost-in-space unless ``strict_hint`` is True.
     ///     hint_uncertainty_deg: Angular uncertainty of the attitude hint, in degrees.
     ///     hint_uncertainty_rad: Angular uncertainty of the attitude hint, in radians.
     ///         At most one of the two may be provided; default 1° if neither is set.
     ///         Used to size the catalog cone search and the initial pixel match radius.
     ///         Ignored unless ``attitude_hint`` is set.
+    ///     initial_centroid_limit: Optional brightest usable centroid count (at
+    ///         least 5) for a first lost-in-space attempt, including verification
+    ///         and refinement. On no match or too few stars, retry with all
+    ///         centroids within the same budgets. Indices refer to the original
+    ///         input. Tracking always uses the full set. Default None.
     ///     strict_hint: If True, do not fall back to lost-in-space if the hinted
     ///         solve fails. Default False. Ignored unless ``attitude_hint`` is set.
     ///
     /// Returns:
     ///     SolveResult on success, or a (falsy) SolveFailure carrying the
     ///     failure reason (``status``: ``'no_match'`` / ``'timeout'`` /
-    ///     ``'too_few'``) and ``solve_time_ms``. Use ``if result:`` to
-    ///     distinguish the two.
+    ///     ``'too_few'`` / ``'invalid_config'``) and ``solve_time_ms``. Use
+    ///     ``if result:`` to distinguish the two.
     #[pyo3(signature = (
         centroids,
         fov_estimate_deg = None,
@@ -209,6 +243,8 @@ impl PySolverDatabase {
         match_radius = 0.01,
         match_threshold = 1e-5,
         solve_timeout_ms = Some(5000),
+        max_patterns_checked = Some(SolveConfig::DEFAULT_MAX_PATTERNS_CHECKED),
+        pattern_checking_stars = SolveConfig::DEFAULT_PATTERN_CHECKING_STARS,
         match_max_error = None,
         camera_model = None,
         observer_velocity_km_s = None,
@@ -216,6 +252,8 @@ impl PySolverDatabase {
         hint_uncertainty_deg = None,
         hint_uncertainty_rad = None,
         strict_hint = false,
+        *,
+        initial_centroid_limit = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn solve_from_centroids<'py>(
@@ -232,6 +270,8 @@ impl PySolverDatabase {
         match_radius: f32,
         match_threshold: f64,
         solve_timeout_ms: Option<u64>,
+        max_patterns_checked: Option<u64>,
+        pattern_checking_stars: u32,
         match_max_error: Option<f32>,
         camera_model: Option<PyCameraModel>,
         observer_velocity_km_s: Option<[f64; 3]>,
@@ -239,6 +279,7 @@ impl PySolverDatabase {
         hint_uncertainty_deg: Option<f64>,
         hint_uncertainty_rad: Option<f64>,
         strict_hint: bool,
+        initial_centroid_limit: Option<usize>,
     ) -> PyResult<Py<pyo3::PyAny>> {
         // Accept either a list of Centroid objects or an Nx2/Nx3 numpy array.
         let centroid_vec: Vec<Centroid> = parse_centroids_single(centroids)?;
@@ -254,7 +295,16 @@ impl PySolverDatabase {
         // absent do we build a pinhole model — and only then are fov_estimate_*
         // and the image dimensions needed (and required).
         let cam = match camera_model {
-            Some(py_cam) => py_cam.inner,
+            Some(py_cam) => {
+                // A degenerate model (zero/NaN focal length, zero dimensions,
+                // inconsistent distortion) can only produce a guaranteed
+                // NoMatch or a panic deep in the solver — reject it here.
+                py_cam
+                    .inner
+                    .validate()
+                    .map_err(crate::helpers::map_tetra3_err)?;
+                py_cam.inner
+            }
             None => {
                 let fov_rad = exactly_one_angle_rad(
                     fov_estimate_deg,
@@ -262,6 +312,17 @@ impl PySolverDatabase {
                     "Specify exactly one of fov_estimate_deg or fov_estimate_rad, not both",
                     "Must specify fov_estimate_deg or fov_estimate_rad (or pass camera_model)",
                 )?;
+                // CameraModel::from_fov panics (by contract) outside (0, π);
+                // from Python that must be a ValueError instead.
+                if !(fov_rad.is_finite()
+                    && fov_rad > 0.0
+                    && (fov_rad as f64) < std::f64::consts::PI)
+                {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "fov_estimate must be in (0, 180) degrees, got {} rad",
+                        fov_rad
+                    )));
+                }
                 let (img_width, img_height) =
                     resolve_image_dims(image_shape, image_width, image_height)?;
                 CameraModel::from_fov(fov_rad as f64, img_width, img_height)
@@ -288,6 +349,8 @@ impl PySolverDatabase {
             match_radius,
             match_threshold,
             solve_timeout_ms,
+            max_patterns_checked,
+            pattern_checking_stars,
             match_max_error,
             camera_model: cam,
             observer_velocity_km_s,
@@ -296,7 +359,14 @@ impl PySolverDatabase {
             strict_hint,
         };
 
-        let result = self.inner.solve_from_centroids(&centroid_vec, &config);
+        // The solve can run up to its timeout (default 5 s) on pure-Rust data;
+        // release the GIL so other Python threads keep running.
+        let result = py.detach(|| match initial_centroid_limit {
+            Some(limit) => self
+                .inner
+                .solve_from_centroids_adaptive(&centroid_vec, &config, limit),
+            None => self.inner.solve_from_centroids(&centroid_vec, &config),
+        });
 
         match result {
             Ok(solution) => Ok(PySolveResult::from_solution(solution)
@@ -415,15 +485,25 @@ impl PySolverDatabase {
     }
 
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, (Vec<u8>,))> {
-        let bytes = slf.borrow().inner.to_bytes();
+        let bytes = slf
+            .borrow()
+            .inner
+            .to_bytes()
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         let from_bytes = slf.get_type().getattr("_from_pickle_bytes")?;
         Ok((from_bytes.unbind(), (bytes,)))
     }
 
     #[staticmethod]
-    fn _from_pickle_bytes(data: &[u8]) -> PyResult<Self> {
-        let inner = postcard::from_bytes::<SolverDatabase>(data)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    fn _from_pickle_bytes(py: Python<'_>, data: &[u8]) -> PyResult<Self> {
+        // Header-aware decode + the same invariant checks as load_from_file
+        // (corrupt pickle bytes must raise, never panic mid-solve). Pickles
+        // from before the file header existed still load (legacy path).
+        // Multi-threaded like load_from_file, on the module's own pool: a
+        // database unpickled in a forked `multiprocessing` worker is the
+        // common way to meet a pool inherited across fork().
+        let inner = crate::threads::run_default(py, || SolverDatabase::from_bytes(data))?
+            .map_err(crate::helpers::map_tetra3_err)?;
         Ok(Self { inner })
     }
 
@@ -526,10 +606,8 @@ impl PySolverDatabase {
     /// - ``"polynomial"`` (default) — SIP-like polynomial of the given
     ///   ``order``. Captures arbitrary 2D distortion including tangential
     ///   and decentering terms; preferred for off-axis CCDs (e.g. TESS).
-    /// - ``"radial"`` — Brown-Conrady ``(k1, k2, k3)`` radial distortion.
-    ///   Three parameters total — well-conditioned with few matches and the
-    ///   standard model in computer-vision camera calibration. Assumes
-    ///   distortion is symmetric about the optical center.
+    /// - ``"radial"`` — Brown-Conrady radial and tangential coefficients
+    ///   ``(k1, k2, k3, p1, p2)`` fitted jointly with the optical center and focal scale.
     ///
     /// Args:
     ///     solve_results: A SolveResult, or a list that may mix SolveResult
@@ -551,6 +629,10 @@ impl PySolverDatabase {
     /// Returns:
     ///     CalibrateResult with camera_model, rmse_before_px, rmse_after_px,
     ///     n_inliers, n_outliers, and iterations.
+    ///
+    /// Raises:
+    ///     ValueError: If successful solves tie on parity or no distortion fit
+    ///         completes. Only images with the majority parity contribute.
     #[pyo3(signature = (
         solve_results,
         centroids,
@@ -566,7 +648,7 @@ impl PySolverDatabase {
     #[allow(clippy::too_many_arguments)]
     fn calibrate_camera<'py>(
         &self,
-        _py: Python<'py>,
+        py: Python<'py>,
         solve_results: &Bound<'py, pyo3::PyAny>,
         centroids: &Bound<'py, pyo3::PyAny>,
         image_width: Option<u32>,
@@ -611,15 +693,20 @@ impl PySolverDatabase {
             convergence_threshold_px,
         };
 
-        let result = calibrate_camera(
-            &sr_refs,
-            &cent_refs,
-            &self.inner,
-            img_width,
-            img_height,
-            &config,
-        )
-        .map_err(crate::helpers::map_tetra3_err)?;
+        // Calibration iterates WCS refinement over all images on pure-Rust
+        // data; release the GIL for the duration.
+        let result = py
+            .detach(|| {
+                calibrate_camera(
+                    &sr_refs,
+                    &cent_refs,
+                    &self.inner,
+                    img_width,
+                    img_height,
+                    &config,
+                )
+            })
+            .map_err(crate::helpers::map_tetra3_err)?;
 
         Ok(PyCalibrateResult { inner: result })
     }
@@ -630,7 +717,8 @@ impl PySolverDatabase {
 /// Accepts either a 4-element quaternion `[w, x, y, z]` (list or 1D ndarray)
 /// or a 3×3 rotation matrix (2D ndarray).
 fn parse_attitude_hint(obj: &Bound<'_, pyo3::PyAny>) -> PyResult<tetra3::Quaternion> {
-    use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
+    use numpy::ndarray::Ix2;
+    use numpy::PyUntypedArrayMethods;
     use pyo3::exceptions::PyValueError;
 
     // Build a unit quaternion from raw [w, x, y, z], rejecting a degenerate
@@ -662,8 +750,8 @@ fn parse_attitude_hint(obj: &Bound<'_, pyo3::PyAny>) -> PyResult<tetra3::Quatern
         }
         return quat_from_wxyz(vec[0], vec[1], vec[2], vec[3]);
     }
-    // Try a 3×3 rotation matrix.
-    if let Ok(arr) = obj.extract::<PyReadonlyArray2<f64>>() {
+    // Try a 3×3 rotation matrix (any numeric dtype, e.g. float32).
+    if let Some(arr) = crate::helpers::extract_f64_array::<Ix2>(obj)? {
         let shape = arr.shape();
         if shape != [3, 3] {
             return Err(PyValueError::new_err(format!(

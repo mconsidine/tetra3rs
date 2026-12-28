@@ -1,11 +1,13 @@
 use numpy::ndarray;
-use numpy::{PyArray1, PyArray2, PyReadonlyArray1};
+use numpy::ndarray::Ix1;
+use numpy::{PyArray1, PyArray2};
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 
 use tetra3::solver::{Solution, SolveFailure, SolveStatus};
 
 use crate::camera_model::PyCameraModel;
+use crate::helpers::extract_f64_array;
 
 /// Result of a successful plate-solve.
 ///
@@ -155,7 +157,7 @@ impl PySolveResult {
         self.inner.max_err_rad.to_degrees() as f64 * 3600.0
     }
 
-    /// False-positive probability (lower is better).
+    /// Verification score (lower is better). This is not a calibrated probability.
     #[getter]
     fn probability(&self) -> f64 {
         self.inner.prob
@@ -234,6 +236,35 @@ impl PySolveResult {
         )
     }
 
+    /// Covariance of the refined attitude parameters ``[theta, xi0, eta0]``
+    /// as a 3x3 numpy array in rad²: roll about the boresight and the
+    /// tangent-plane offsets of the boresight (East, North at CRVAL).
+    ///
+    /// Estimated from the refinement's normal equations and the observed
+    /// centroid scatter (``sigma² · (JᵀJ)⁻¹``, ``sigma² = Σ residual² /
+    /// (2n − 3)``). The diagonal is ``inf`` when the fit is unconstrained.
+    #[getter]
+    fn attitude_cov_rad2<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        let c = self.inner.attitude_cov_rad2;
+        PyArray2::from_owned_array(
+            py,
+            ndarray::array![
+                [c[0][0], c[0][1], c[0][2]],
+                [c[1][0], c[1][1], c[1][2]],
+                [c[2][0], c[2][1], c[2][2]]
+            ],
+        )
+    }
+
+    /// 1-sigma uncertainties ``[sigma_theta, sigma_xi, sigma_eta]`` of the
+    /// refined attitude in radians (square roots of the diagonal of
+    /// ``attitude_cov_rad2``). The boresight pointing uncertainty is
+    /// ``hypot(sigma_xi, sigma_eta)``.
+    #[getter]
+    fn attitude_sigma_rad<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_vec(py, self.inner.attitude_sigma_rad().to_vec())
+    }
+
     /// WCS reference point RA in degrees.
     ///
     /// The tangent point of the gnomonic (TAN) projection, close to the boresight.
@@ -246,6 +277,16 @@ impl PySolveResult {
     #[getter]
     fn crval_dec_deg(&self) -> f64 {
         self.inner.crval_rad[1].to_degrees()
+    }
+
+    /// Observer velocity (km/s, ICRS) the solve corrected stellar aberration
+    /// for — the ``observer_velocity_km_s`` it was called with — or ``None``.
+    /// ``SolverDatabase.calibrate_camera`` reuses it per image.
+    #[getter]
+    fn observer_velocity_km_s<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
+        self.inner
+            .observer_velocity_km_s
+            .map(|v| PyArray1::from_vec(py, v.to_vec()))
     }
 
     /// Optical center offset from the geometric image center, in pixels [x, y].
@@ -262,6 +303,13 @@ impl PySolveResult {
     #[staticmethod]
     fn _from_pickle_bytes(data: &[u8]) -> PyResult<Self> {
         let solution = crate::helpers::from_postcard_bytes::<Solution>(data)?;
+        // The embedded camera model drives pixel_to_world / world_to_pixel;
+        // tampered bytes could give it an inconsistent distortion that
+        // panics on first use.
+        solution
+            .camera_model
+            .validate()
+            .map_err(crate::helpers::map_tetra3_err)?;
         Ok(Self::from_solution(solution))
     }
 
@@ -307,7 +355,8 @@ impl PySolveResult {
     /// origin at the image center, +X right, +Y down.
     ///
     /// Args:
-    ///     x: X pixel coordinate(s). Scalar or 1D numpy array.
+    ///     x: X pixel coordinate(s). Scalar or 1D numpy array (any numeric
+    ///         dtype; computed in float64).
     ///     y: Y pixel coordinate(s). Scalar or 1D numpy array.
     ///
     /// Returns:
@@ -321,11 +370,10 @@ impl PySolveResult {
         x: &Bound<'py, PyAny>,
         y: &Bound<'py, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        // Try array path first
-        if let (Ok(x_arr), Ok(y_arr)) = (
-            x.extract::<PyReadonlyArray1<f64>>(),
-            y.extract::<PyReadonlyArray1<f64>>(),
-        ) {
+        // Array path first: 1-D arrays of any numeric dtype (e.g. float32)
+        if let (Some(x_arr), Some(y_arr)) =
+            (extract_f64_array::<Ix1>(x)?, extract_f64_array::<Ix1>(y)?)
+        {
             let xa = x_arr.as_array();
             let ya = y_arr.as_array();
             let n = xa.len();
@@ -350,7 +398,7 @@ impl PySolveResult {
             Ok((ra, dec).into_pyobject(py)?.into_any().unbind())
         } else {
             Err(pyo3::exceptions::PyTypeError::new_err(
-                "x and y must be scalars or 1D numpy arrays of float64",
+                "x and y must both be scalars or both be 1D numeric numpy arrays",
             ))
         }
     }
@@ -361,7 +409,8 @@ impl PySolveResult {
     /// origin at the image center, +X right, +Y down.
     ///
     /// Args:
-    ///     ra_deg: Right ascension in degrees. Scalar or 1D numpy array.
+    ///     ra_deg: Right ascension in degrees. Scalar or 1D numpy array (any
+    ///         numeric dtype; computed in float64).
     ///     dec_deg: Declination in degrees. Scalar or 1D numpy array.
     ///
     /// Returns:
@@ -375,10 +424,10 @@ impl PySolveResult {
         ra_deg: &Bound<'py, PyAny>,
         dec_deg: &Bound<'py, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        // Try array path first
-        if let (Ok(ra_arr), Ok(dec_arr)) = (
-            ra_deg.extract::<PyReadonlyArray1<f64>>(),
-            dec_deg.extract::<PyReadonlyArray1<f64>>(),
+        // Array path first: 1-D arrays of any numeric dtype (e.g. float32)
+        if let (Some(ra_arr), Some(dec_arr)) = (
+            extract_f64_array::<Ix1>(ra_deg)?,
+            extract_f64_array::<Ix1>(dec_deg)?,
         ) {
             let ra_a = ra_arr.as_array();
             let dec_a = dec_arr.as_array();
@@ -413,7 +462,7 @@ impl PySolveResult {
             }
         } else {
             Err(pyo3::exceptions::PyTypeError::new_err(
-                "ra_deg and dec_deg must be scalars or 1D numpy arrays of float64",
+                "ra_deg and dec_deg must both be scalars or both be 1D numeric numpy arrays",
             ))
         }
     }
@@ -441,6 +490,7 @@ impl PySolveFailure {
             SolveStatus::NoMatch => "no_match",
             SolveStatus::Timeout => "timeout",
             SolveStatus::TooFew => "too_few",
+            SolveStatus::InvalidConfig => "invalid_config",
         }
     }
 }
@@ -449,7 +499,9 @@ impl PySolveFailure {
 impl PySolveFailure {
     /// Why the solve produced no solution: ``'no_match'`` (all pattern
     /// combinations exhausted), ``'timeout'`` (``solve_timeout_ms`` reached),
-    /// or ``'too_few'`` (fewer than 4 usable centroids).
+    /// ``'too_few'`` (too few usable centroids for the selected mode), or
+    /// ``'invalid_config'`` (degenerate camera model or non-finite matching
+    /// parameters — nothing was searched).
     #[getter]
     fn status(&self) -> &'static str {
         self.status_str()

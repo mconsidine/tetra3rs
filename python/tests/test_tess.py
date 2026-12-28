@@ -1,4 +1,4 @@
-"""TESS multi-image calibration test — mirrors tess_multi_image.ipynb.
+"""TESS multi-image calibration test — uses the same sectors as the TESS tutorial.
 
 Extracts centroids from 10 TESS FFI images (same CCD across sectors),
 iteratively solves + calibrates with progressively tighter parameters,
@@ -6,6 +6,8 @@ and verifies final RMSE and WCS agreement.
 
 Requires Gaia catalog and TESS same-CCD images (downloaded from GCS).
 """
+
+from statistics import median
 
 import pytest
 import tetra3rs
@@ -17,17 +19,33 @@ from .conftest import (
     read_fits_image,
 )
 
+# Extraction settings for TESS full-frame images (mirrors `tess_extract_config`
+# in the Rust TESS tests). The PSF is undersampled (sigma ~0.75 px); the field
+# is crowded, so only high-SNR stars are wanted and the background grid is
+# coarse; and saturated stars bleed along columns, so the elongation gate is
+# loosened to keep the mildly bled bright stars the solver's patterns need.
+TESS_EXTRACT = dict(
+    psf_sigma=0.8,
+    sigma_threshold=50.0,
+    bg_block_size=128,
+    max_elongation=6.0,
+)
+
 
 class TestTessMultiImageCalibration:
     """Multi-image tiered calibration on TESS Camera 1 CCD 1."""
 
-    def test_tiered_calibration(self, tess_db, tess_image_paths):
+    @pytest.mark.parametrize("holdout", [None, 17])
+    def test_tiered_calibration(self, tess_db, tess_image_paths, holdout):
         available = sorted(tess_image_paths.keys())
         if len(available) < 5:
             pytest.skip(f"Only {len(available)} TESS images available, need >= 5")
 
         # Use all available sectors that are in the notebook list
         sectors = [s for s in TESS_SECTORS if s in tess_image_paths]
+
+        if holdout is not None and len(sectors) != len(TESS_SECTORS):
+            pytest.skip("The sector 17 regression uses all nine other training fields")
 
         # -- Extract centroids from all images --
         all_centroids = []
@@ -40,19 +58,15 @@ class TestTessMultiImageCalibration:
             image, headers = read_fits_image(path, hdu_index=1)
             image = image[:2048, 44:2092].copy()
 
-            ext = tetra3rs.extract_centroids(
-                image,
-                sigma_threshold=180.0,
-                min_pixels=3,
-                max_pixels=10000,
-                local_bg_block_size=16,
-                max_elongation=6.0,
-                # Mirror the Rust TESS tests: threshold tuned for the
-                # unfiltered image.
-                matched_filter_sigma=None,
-            )
+            ext = tetra3rs.extract_centroids(image, **TESS_EXTRACT)
             all_centroids.append(ext.centroids)
             all_headers.append(headers)
+
+        if holdout is not None:
+            index = sectors.index(holdout)
+            held_centroids = all_centroids.pop(index)
+            held_headers = all_headers.pop(index)
+            sectors.pop(index)
 
         # -- Tiered solve + calibrate (matching notebook) --
         pass_configs = [
@@ -88,6 +102,26 @@ class TestTessMultiImageCalibration:
                 order=cal_order,
             )
             camera_model = cal.camera_model
+
+        if holdout is not None:
+            # A scale error can leave the center accurate while moving the
+            # corners by several arcseconds. Check the entire science region.
+            held = tess_db.solve_from_centroids(
+                held_centroids, camera_model=camera_model,
+                match_radius=0.002, fov_max_error_deg=0.5,
+            )
+            assert held, held.status
+            assert held.rmse_arcsec < 3.0
+            grid = range(-900, 901, 450)
+            errors = [
+                3600 * angular_sep_deg(
+                    *held.pixel_to_world(x, y),
+                    *fits_pixel_to_radec(held_headers, 1067.5 + x, 1023.5 + y),
+                )
+                for x in grid for y in grid
+            ]
+            assert median(errors) < 3.0
+            return
 
         # -- Verify final results --
         # All images should be solved
@@ -165,15 +199,7 @@ class TestTessMultiImageCalibration:
             image = image[:2048, 44:2092].copy()
             ext = tetra3rs.extract_centroids(
                 image,
-                sigma_threshold=180.0,
-                min_pixels=3,
-                max_pixels=10000,
-                local_bg_block_size=16,
-                max_elongation=6.0,
-                # Mirror the Rust TESS tests: threshold tuned for the
-                # unfiltered image.
-                matched_filter_sigma=None,
-            )
+**TESS_EXTRACT)
             all_centroids.append(ext.centroids)
             all_headers.append(headers)
 

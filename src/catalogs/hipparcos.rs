@@ -9,6 +9,7 @@
 //! The file `data/hip2.dat` in this crate is a copy of the catalog
 //! as of 2025-11-15.
 
+use crate::prelude::*;
 /// A star from the Hipparcos catalog.
 ///
 /// Only the fields the solver consumes (position, proper motion, and the
@@ -40,22 +41,40 @@ impl HipparcosStar {
     }
 }
 
+/// Extract a fixed-width column as `&str`, or `None` if the bytes in that
+/// range are not valid UTF-8. Slicing the record as bytes (not `&str`) keeps
+/// a multi-byte character straddling a column boundary from panicking — such
+/// a line is malformed and gets skipped like any other unparseable record.
+fn column(record: &[u8], range: core::ops::Range<usize>) -> Option<&str> {
+    core::str::from_utf8(record.get(range)?).ok()
+}
+
 /// Parse a single Hipparcos catalog record into a `HipparcosStar`.
 fn parse_hipparcos_star(record: &str) -> Option<HipparcosStar> {
+    let bytes = record.as_bytes();
     // Highest column offset the parser reads is the B−V field ending at 158.
-    if record.len() < 158 {
+    if bytes.len() < 158 {
         return None;
     }
 
-    Some(HipparcosStar {
-        hip: record[0..6].trim().parse().ok()?,
-        ra_rad: record[15..28].trim().parse().ok()?,
-        dec_rad: record[29..42].trim().parse().ok()?,
-        pm_ra: record[51..59].trim().parse().ok()?,
-        pm_dec: record[60..68].trim().parse().ok()?,
-        hpmag: record[129..136].trim().parse().ok()?,
-        b_v: record[152..158].trim().parse().ok()?,
-    })
+    let star = HipparcosStar {
+        hip: column(bytes, 0..6)?.trim().parse().ok()?,
+        ra_rad: column(bytes, 15..28)?.trim().parse().ok()?,
+        dec_rad: column(bytes, 29..42)?.trim().parse().ok()?,
+        pm_ra: column(bytes, 51..59)?.trim().parse().ok()?,
+        pm_dec: column(bytes, 60..68)?.trim().parse().ok()?,
+        hpmag: column(bytes, 129..136)?.trim().parse().ok()?,
+        b_v: column(bytes, 152..158)?.trim().parse().ok()?,
+    };
+    // Rust's float parser accepts "NaN" and "inf"; such a record is as
+    // unusable as an unparseable one (see the Gaia loader).
+    let finite = star.ra_rad.is_finite()
+        && star.dec_rad.is_finite()
+        && star.pm_ra.is_finite()
+        && star.pm_dec.is_finite()
+        && star.hpmag.is_finite()
+        && star.b_v.is_finite();
+    finite.then_some(star)
 }
 
 /// Load the Hipparcos catalog from an in-memory string.
@@ -63,6 +82,8 @@ pub fn load_hipparcos_catalog(data: &str) -> Vec<HipparcosStar> {
     data.lines().filter_map(parse_hipparcos_star).collect()
 }
 
+/// Requires the `std` feature (file I/O).
+#[cfg(feature = "std")]
 pub fn load_hipparcos_catalog_from_file<P: AsRef<std::path::Path>>(
     path: P,
 ) -> crate::Result<Vec<HipparcosStar>> {
@@ -78,7 +99,7 @@ pub fn load_hipparcos_catalog_from_file<P: AsRef<std::path::Path>>(
     }
     let dropped = total_lines - stars.len();
     if dropped > 0 {
-        tracing::warn!("Hipparcos catalog: skipped {dropped} unparseable line(s)");
+        log::warn!("Hipparcos catalog: skipped {dropped} unparseable line(s)");
     }
     Ok(stars)
 }
@@ -88,11 +109,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn multibyte_utf8_line_is_skipped_not_panicked() {
+        // Regression: `&str` byte-range slicing panicked when a multi-byte
+        // character straddled a fixed-width column boundary (e.g. at byte 5).
+        let mut line = String::from("  12é"); // 'é' spans bytes 4..6 — across the 0..6 boundary
+        line.push_str(&" ".repeat(160));
+        assert!(parse_hipparcos_star(&line).is_none());
+
+        // A fully multi-byte line long enough to pass the length gate.
+        let junk = "é".repeat(100);
+        assert!(parse_hipparcos_star(&junk).is_none());
+    }
+
+    #[test]
     #[ignore]
     fn load_hipparcos_from_file() {
         let fname = "data/hip2.dat";
         let data = std::fs::read_to_string(fname).expect("Failed to read Hipparcos catalog file");
         let stars = load_hipparcos_catalog(&data);
         assert!(!stars.is_empty());
+    }
+
+    /// A record with the seven parsed columns filled in.
+    fn record(ra: &str, hpmag: &str) -> String {
+        let mut line = vec![b' '; 160];
+        let mut put = |start: usize, text: &str| {
+            line[start..start + text.len()].copy_from_slice(text.as_bytes());
+        };
+        put(0, "1");
+        put(15, ra);
+        put(29, "0.5");
+        put(51, "1.0");
+        put(60, "-2.0");
+        put(129, hpmag);
+        put(152, "0.6");
+        String::from_utf8(line).unwrap()
+    }
+
+    #[test]
+    fn non_finite_fields_are_skipped() {
+        // `str::parse::<f64>` accepts "NaN" and "inf".
+        assert!(parse_hipparcos_star(&record("1.25", "7.1")).is_some());
+        assert!(parse_hipparcos_star(&record("NaN", "7.1")).is_none());
+        assert!(parse_hipparcos_star(&record("1.25", "inf")).is_none());
     }
 }

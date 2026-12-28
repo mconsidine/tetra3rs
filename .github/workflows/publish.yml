@@ -16,22 +16,22 @@ jobs:
     name: Python tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.15"
 
       - name: Cache test data
         id: cache-test-data
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: data
-          key: test-data-v6
+          key: test-data-v7
 
       - name: Download test data
         if: steps.cache-test-data.outputs.cache-hit != 'true'
@@ -71,15 +71,15 @@ jobs:
       # unwanted auto extras (win32, i686, musllinux) are skipped in
       # pyproject.toml.
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14, windows-latest]
-        python: [cp310, cp311, cp312, cp313, cp314]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
+        python: [cp311, cp312, cp313, cp314, cp315]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - uses: pypa/cibuildwheel@v3.3
+      - uses: pypa/cibuildwheel@v4.3.1
         env:
           # Build only this job's Python version (overrides pyproject `build`).
           CIBW_BUILD: ${{ matrix.python }}-*
@@ -96,7 +96,7 @@ jobs:
     needs: [test]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

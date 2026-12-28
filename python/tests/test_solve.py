@@ -199,6 +199,141 @@ class TestSolveFromCentroids:
                 attitude_hint=[0.0, 0.0, 0.0, 0.0],
             )
 
+    def test_invalid_config_status(self, skyview_db):
+        """Non-finite matching parameters fail fast with 'invalid_config'
+        instead of burning the search to a guaranteed 'no_match'."""
+        centroids = np.array(
+            [[40.0 * i - 100.0, 25.0 * i - 60.0] for i in range(6)], dtype=np.float64
+        )
+        result = skyview_db.solve_from_centroids(
+            centroids,
+            fov_estimate_deg=10.0,
+            image_width=2048,
+            image_height=2048,
+            match_radius=float("nan"),
+        )
+        assert not result
+        assert result.status == "invalid_config"
+        assert result.solve_time_ms < 100.0
+
+    def test_adaptive_brightness_order_and_retry(self, skyview_db):
+        opts = dict(fov_estimate_deg=10.0, image_shape=(2048, 2048))
+        stars = skyview_db.cone_search(83.0, -1.0, 10.0)
+        f_px = 1024.0 / math.tan(math.radians(5.0))
+        good = project_stars_tan(stars[:50], 83.0, -1.0, f_px, 2048)
+        # Force both preprocessing and brightness sorting to change indices.
+        frame = [tetra3rs.Centroid(math.nan, 0.0, 100.0), *reversed(good)]
+        order = sorted(range(1, len(frame)), key=lambda i: -frame[i].brightness)
+        solve = skyview_db.solve_from_centroids
+        prefix = solve([frame[i] for i in order[:12]], **opts)
+        first = solve(frame, initial_centroid_limit=12, **opts)
+        assert prefix and first
+        np.testing.assert_array_equal(first.matched_catalog_ids, prefix.matched_catalog_ids)
+        np.testing.assert_array_equal(
+            first.matched_centroids, np.array(order)[prefix.matched_centroids]
+        )
+
+        # A tight cluster of bright false detections cannot form a pattern.
+        cluster = [tetra3rs.Centroid(float(i), 0.0, 50.0) for i in range(5)]
+        assert solve(cluster, **opts).status == "too_few"
+        full = solve(cluster + frame, **opts)
+        retry = solve(cluster + frame, initial_centroid_limit=5, **opts)
+        assert retry and full
+        np.testing.assert_array_equal(retry.matched_centroids, full.matched_centroids)
+        np.testing.assert_array_equal(retry.matched_catalog_ids, full.matched_catalog_ids)
+        assert solve(frame, initial_centroid_limit=4, **opts).status == "invalid_config"
+
+    def test_adaptive_pattern_budget_is_shared(self, skyview_db):
+        # All points survive thinning. Each search fits separately in a
+        # 15-pattern budget, but together they need C(5,4) + C(6,4) = 20.
+        frame = np.array([
+            [-817., -714.], [271., -719.], [888., 451.],
+            [-245., -32.], [-661., 803.], [103., 732.],
+        ])
+        opts = dict(fov_estimate_deg=10.0, image_shape=(2048, 2048),
+                    max_patterns_checked=15, solve_timeout_ms=None)
+        solve = skyview_db.solve_from_centroids
+        assert solve(frame, **opts).status == "no_match"
+        assert solve(frame, initial_centroid_limit=6, **opts).status == "no_match"
+        assert solve(frame, initial_centroid_limit=5, **opts).status == "timeout"
+
+    def test_pattern_budget_reports_timeout(self, skyview_db):
+        """A field of random centroids never matches; a small
+        max_patterns_checked ends the search deterministically with 'timeout'
+        long before the wall-clock timeout would."""
+        rng = np.random.default_rng(7)
+        centroids = rng.uniform(-900.0, 900.0, size=(12, 2))
+        result = skyview_db.solve_from_centroids(
+            centroids,
+            fov_estimate_deg=10.0,
+            image_width=2048,
+            image_height=2048,
+            max_patterns_checked=3,
+        )
+        assert not result
+        assert result.status == "timeout"
+        assert result.solve_time_ms < 1000.0
+
+    def test_pattern_budget_zero_is_invalid_config(self, skyview_db):
+        centroids = np.array(
+            [[40.0 * i - 100.0, 25.0 * i - 60.0] for i in range(6)], dtype=np.float64
+        )
+        result = skyview_db.solve_from_centroids(
+            centroids,
+            fov_estimate_deg=10.0,
+            image_width=2048,
+            image_height=2048,
+            max_patterns_checked=0,
+        )
+        assert not result
+        assert result.status == "invalid_config"
+
+    def test_pattern_checking_stars_caps_search(self, skyview_db):
+        """A clean field still solves when only the brightest few centroids
+        may form patterns, and the cap bounds a no-match search."""
+        ra, dec = 83.0, -1.0
+        fov_deg = 10.0
+        image_size = 2048
+        f_px = image_size / (2.0 * math.tan(math.radians(fov_deg / 2.0)))
+        stars = skyview_db.cone_search(ra, dec, fov_deg)
+        centroids = project_stars_tan(stars[:50], ra, dec, f_px, image_size)
+        result = skyview_db.solve_from_centroids(
+            centroids,
+            fov_estimate_deg=fov_deg,
+            image_width=image_size,
+            image_height=image_size,
+            pattern_checking_stars=8,
+        )
+        assert result, f"solve failed: {result}"
+        assert result.num_matches >= 10
+
+        rng = np.random.default_rng(11)
+        random_field = rng.uniform(-900.0, 900.0, size=(40, 2))
+        result = skyview_db.solve_from_centroids(
+            random_field,
+            fov_estimate_deg=fov_deg,
+            image_width=image_size,
+            image_height=image_size,
+            pattern_checking_stars=6,
+            max_patterns_checked=None,
+        )
+        assert not result
+        assert result.status == "no_match"
+
+    def test_pattern_checking_stars_below_four_is_invalid_config(self, skyview_db):
+        centroids = np.array(
+            [[40.0 * i - 100.0, 25.0 * i - 60.0] for i in range(6)], dtype=np.float64
+        )
+        result = skyview_db.solve_from_centroids(
+            centroids,
+            fov_estimate_deg=10.0,
+            image_width=2048,
+            image_height=2048,
+            pattern_checking_stars=3,
+        )
+        assert not result
+        assert result.status == "invalid_config"
+
     def test_solve_with_numpy_array_3col(self, skyview_db):
         """Verify centroids can be passed as Nx3 numpy array (x, y, brightness)."""
         ra, dec = 83.0, -1.0
@@ -333,11 +468,65 @@ class TestSolveResult:
         assert len(ras) == 3
         assert len(decs) == 3
 
+    def test_pixel_world_float32_arrays(self, orion_result):
+        """Both transforms accept float32 arrays and match the float64 result."""
+        r = orion_result
+        xs = np.array([0.0, 100.5, -100.25], dtype=np.float32)
+        ys = np.array([0.0, 50.5, -50.75], dtype=np.float32)
+        ras, decs = r.pixel_to_world(xs, ys)
+        ras64, decs64 = r.pixel_to_world(xs.astype(np.float64), ys.astype(np.float64))
+        assert ras.dtype == np.float64
+        np.testing.assert_array_equal(ras, ras64)
+        np.testing.assert_array_equal(decs, decs64)
+        px, py = r.world_to_pixel(ras.astype(np.float32), decs.astype(np.float32))
+        assert px.dtype == np.float64
+        assert np.max(np.abs(px - xs)) < 1.0 and np.max(np.abs(py - ys)) < 1.0
+
+    def test_pixel_to_world_mixed_scalar_array_raises(self, orion_result):
+        with pytest.raises(TypeError):
+            orion_result.pixel_to_world(1.0, np.array([1.0, 2.0]))
+
     def test_solve_result_pickle(self, orion_result):
         r2 = pickle.loads(pickle.dumps(orion_result))
         assert abs(r2.ra_deg - orion_result.ra_deg) < 1e-6
         assert abs(r2.dec_deg - orion_result.dec_deg) < 1e-6
         assert r2.num_matches == orion_result.num_matches
+        assert np.array_equal(r2.attitude_cov_rad2, orion_result.attitude_cov_rad2)
+
+    def test_observer_velocity_recorded(self, skyview_db, orion_result):
+        assert orion_result.observer_velocity_km_s is None
+        ra, dec = 83.0, -1.0
+        fov_deg = 10.0
+        image_size = 2048
+        f_px = image_size / (2.0 * math.tan(math.radians(fov_deg / 2.0)))
+        stars = skyview_db.cone_search(ra, dec, fov_deg)
+        centroids = project_stars_tan(stars[:50], ra, dec, f_px, image_size)
+        result = skyview_db.solve_from_centroids(
+            centroids,
+            fov_estimate_deg=fov_deg,
+            image_width=image_size,
+            image_height=image_size,
+            observer_velocity_km_s=[10.0, -20.0, 5.0],
+        )
+        assert result
+        assert np.allclose(result.observer_velocity_km_s, [10.0, -20.0, 5.0])
+        r2 = pickle.loads(pickle.dumps(result))
+        assert np.allclose(r2.observer_velocity_km_s, [10.0, -20.0, 5.0])
+
+    def test_attitude_covariance(self, orion_result):
+        cov = orion_result.attitude_cov_rad2
+        assert cov.shape == (3, 3)
+        assert np.allclose(cov, cov.T)
+        assert np.all(np.isfinite(cov)) and np.all(np.diag(cov) > 0)
+        sigma = orion_result.attitude_sigma_rad
+        assert sigma.shape == (3,)
+        assert np.allclose(sigma, np.sqrt(np.diag(cov)))
+        # The boresight uncertainty is a fraction of the per-star RMSE
+        # (n matched stars average down) but not absurdly small.
+        pointing = math.hypot(sigma[1], sigma[2])
+        rmse = math.radians(orion_result.rmse_arcsec / 3600.0)
+        assert pointing < rmse
+        assert pointing > rmse / (10.0 * math.sqrt(orion_result.num_matches))
 
 
 # ---------------------------------------------------------------------------
@@ -378,6 +567,88 @@ class TestCalibration:
         assert cal.rmse_after_px <= cal.rmse_before_px + 0.01
         assert cal.n_inliers > 0
 
+    def test_multi_image_insufficient_points(self, skyview_db):
+        """Two successful solves can still underdetermine the requested fit."""
+        size = 2048
+        f_px = size / (2 * math.tan(math.radians(5)))
+        solves, frames = [], []
+        for ra in (83.0, 84.0):
+            stars = skyview_db.cone_search(ra, -1.0, 10.0)
+            # At most 50 pooled points. Order 6 needs 2 * 28 = 56.
+            frame = project_stars_tan(stars[:50], ra, -1.0, f_px, size)[:25]
+            solve = skyview_db.solve_from_centroids(
+                frame, fov_estimate_deg=10.0, image_width=size, image_height=size
+            )
+            assert solve
+            solves.append(solve)
+            frames.append(frame)
+
+        with pytest.raises(ValueError, match="no distortion fit completed"):
+            skyview_db.calibrate_camera(
+                solves, frames, image_width=size, image_height=size, order=6
+            )
+
+    def test_single_element_list_form(self, skyview_db):
+        """A one-element list of solves + one-element list of centroid sets is
+        the documented list form and must behave like the single form."""
+        ra, dec = 83.0, -1.0
+        fov_deg = 10.0
+        image_size = 2048
+        f_px = image_size / (2.0 * math.tan(math.radians(fov_deg / 2.0)))
+        stars = skyview_db.cone_search(ra, dec, fov_deg)
+        centroids = project_stars_tan(stars[:50], ra, dec, f_px, image_size)
+        result = skyview_db.solve_from_centroids(
+            centroids,
+            fov_estimate_deg=fov_deg,
+            image_width=image_size,
+            image_height=image_size,
+            fov_max_error_deg=3.0,
+        )
+        assert result
+
+        single = skyview_db.calibrate_camera(
+            result, centroids, image_width=image_size, image_height=image_size, order=2
+        )
+        listed = skyview_db.calibrate_camera(
+            [result],
+            [centroids],
+            image_width=image_size,
+            image_height=image_size,
+            order=2,
+        )
+        assert listed.n_inliers == single.n_inliers
+        assert abs(listed.rmse_after_px - single.rmse_after_px) < 1e-9
+
+        # List of solves with a bare centroid set is not the list form
+        # (here a 50-element list of Centroid vs. 1 solve → length mismatch).
+        with pytest.raises((TypeError, ValueError)):
+            skyview_db.calibrate_camera(
+                [result], centroids, image_width=image_size, image_height=image_size
+            )
+
+    def test_zero_image_dims_rejected(self, skyview_db):
+        ra, dec = 83.0, -1.0
+        fov_deg = 10.0
+        image_size = 2048
+        f_px = image_size / (2.0 * math.tan(math.radians(fov_deg / 2.0)))
+        stars = skyview_db.cone_search(ra, dec, fov_deg)
+        centroids = project_stars_tan(stars[:50], ra, dec, f_px, image_size)
+        result = skyview_db.solve_from_centroids(
+            centroids,
+            fov_estimate_deg=fov_deg,
+            image_width=image_size,
+            image_height=image_size,
+            fov_max_error_deg=3.0,
+        )
+        with pytest.raises(ValueError, match="non-zero"):
+            skyview_db.calibrate_camera(
+                result, centroids, image_width=0, image_height=0, order=2
+            )
+        with pytest.raises(ValueError, match="non-zero"):
+            skyview_db.solve_from_centroids(
+                centroids, fov_estimate_deg=fov_deg, image_width=0, image_height=0
+            )
+
     def test_calibrate_result_pickle(self, skyview_db):
         ra, dec = 83.0, -1.0
         fov_deg = 10.0
@@ -415,7 +686,37 @@ class TestTrackingMode:
         stars = skyview_db.cone_search(ra, dec, fov_deg)
         return project_stars_tan(stars[:50], ra, dec, f_px, image_size)
 
-    @pytest.mark.parametrize("hint_kind", ["quaternion", "rotation_matrix"])
+    def test_tracking_refits_after_outlier_rejection(self, skyview_db):
+        """A clipped centroid must have no influence on the final attitude."""
+        frame = self._make_centroids(skyview_db, 83.0, -1.0, 10.0, 2048)
+        frame.pop(16)  # Exclude a close double from this Orion fixture.
+        opts = dict(fov_estimate_deg=10.0, image_width=2048, image_height=2048)
+        initial = skyview_db.solve_from_centroids(frame, **opts)
+        assert initial
+        opts.update(
+            camera_model=initial.camera_model,
+            attitude_hint=initial.quaternion,
+            hint_uncertainty_deg=1.0,
+            strict_hint=True,
+        )
+        clean = skyview_db.solve_from_centroids(frame[1:], **opts)
+        c = frame[0]
+        frame[0] = tetra3rs.Centroid(c.x + 10, c.y, c.brightness)
+        clipped = skyview_db.solve_from_centroids(frame, **opts)
+        assert clean and clipped
+        # The reference frame omits index zero, so shift its indices back.
+        assert set(zip(clean.matched_catalog_ids, clean.matched_centroids + 1)) == set(
+            zip(clipped.matched_catalog_ids, clipped.matched_centroids)
+        )
+        assert clipped.rmse_arcsec < 0.05
+        assert angular_sep_deg(
+            clean.ra_deg, clean.dec_deg, clipped.ra_deg, clipped.dec_deg
+        ) * 3600 < 0.05
+
+    @pytest.mark.parametrize(
+        "hint_kind",
+        ["quaternion", "rotation_matrix", "quaternion_f32", "rotation_matrix_f32"],
+    )
     def test_tracking_with_hint(self, skyview_db, hint_kind):
         """LIS solve → perturb attitude → re-solve with hint. Must agree with LIS."""
         ra, dec, fov_deg, image_size = 83.0, -1.0, 10.0, 2048
@@ -451,7 +752,7 @@ class TestTrackingMode:
         ])
 
         # Pass either the quaternion or the rotation matrix form.
-        if hint_kind == "quaternion":
+        if hint_kind.startswith("quaternion"):
             hint = hinted_quat
         else:
             # Build the rotation matrix from the perturbed quaternion.
@@ -461,6 +762,8 @@ class TestTrackingMode:
                 [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
                 [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
             ])
+        if hint_kind.endswith("_f32"):
+            hint = hint.astype(np.float32)
 
         tracked = skyview_db.solve_from_centroids(
             centroids,
